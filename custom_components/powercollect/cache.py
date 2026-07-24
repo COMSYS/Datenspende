@@ -14,7 +14,7 @@ from .api import (
     PowerCollectDuplicateError,
     PowerCollectRequestError,
 )
-from .const import DOMAIN, MAX_CACHED_READINGS, STORAGE_VERSION
+from .const import DOMAIN, HEAD_RETRY_WARN_AFTER, MAX_CACHED_READINGS, STORAGE_VERSION
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -51,12 +51,15 @@ class SubmissionCache:
         self, hass: HomeAssistant, entry_id: str, api: PowerCollectAPI
     ) -> None:
         """Initialize the cache for one config entry."""
+        self._hass = hass
         self._api = api
         self._store: Store[CacheData] = Store(
             hass, STORAGE_VERSION, _storage_key(entry_id)
         )
+        self._save_requested_at: float | None = None
         self._pending: list[dict[str, Any]] = []
         self._donated = 0
+        self._head_retries = 0
         self._listeners: set[CALLBACK_TYPE] = set()
         self._lock = asyncio.Lock()
 
@@ -129,17 +132,37 @@ class SubmissionCache:
                         err,
                         item,
                     )
+                except (KeyError, TypeError, ValueError) as err:
+                    # A reading restored from an older cache file can be missing
+                    # or malformed. Escaping here would abort every future flush
+                    # at the same head item and stall the donation for good.
+                    _LOGGER.error(
+                        "Dropping malformed cached reading (%s): %s", err, item
+                    )
                 except (PowerCollectConnError, PowerCollectAuthError) as err:
                     # Server unreachable or rejecting the client as a whole:
                     # keep everything queued and retry on the next flush.
-                    _LOGGER.debug(
-                        "Submission failed, %s reading(s) remain cached: %s",
-                        len(self._pending),
-                        err,
-                    )
+                    self._head_retries += 1
+                    if self._head_retries == HEAD_RETRY_WARN_AFTER:
+                        _LOGGER.warning(
+                            "Reading has failed %s times and is blocking %s queued "
+                            "reading(s) behind it; donation is stalled until it "
+                            "succeeds (%s): %s",
+                            self._head_retries,
+                            len(self._pending) - 1,
+                            err,
+                            item,
+                        )
+                    else:
+                        _LOGGER.debug(
+                            "Submission failed, %s reading(s) remain cached: %s",
+                            len(self._pending),
+                            err,
+                        )
                     break
                 else:
                     self._donated += 1
+                self._head_retries = 0
                 # The cap in async_add may drop head items while a submission
                 # is in flight; only pop if this item is still the head.
                 if self._pending and self._pending[0] is item:
@@ -151,6 +174,16 @@ class SubmissionCache:
 
     @callback
     def _schedule_save(self) -> None:
+        # Store.async_delay_save pushes its pending write further out on every
+        # call, so calling it once per reading starves the write indefinitely
+        # and the queue would only reach disk on a clean shutdown. Request a
+        # save at most once per SAVE_DELAY so it actually fires.
+        now = self._hass.loop.time()
+        if self._save_requested_at is not None and now - self._save_requested_at < (
+            SAVE_DELAY
+        ):
+            return
+        self._save_requested_at = now
         self._store.async_delay_save(
             lambda: CacheData(pending=self._pending, donated=self._donated), SAVE_DELAY
         )

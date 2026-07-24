@@ -105,9 +105,17 @@ async def handle_api_error(response: aiohttp.ClientResponse) -> NoReturn:
     if status == 409 and code == "validation_email":
         raise PowerCollectAuthError(f"Email validation error: {message}")
 
-    raise PowerCollectConnError(
-        f"Failed to connect: {response.status}, {code}, {message}"
-    )
+    # The server answered, so this is not a connectivity problem. Only classify
+    # what a retry can actually fix as retryable: anything else must become a
+    # permanent error, otherwise a single unrecognised response blocks the head
+    # of the submission queue and stalls every reading behind it.
+    if status in (401, 403):
+        raise PowerCollectAuthError(f"Unauthorized: {status}, {code}, {message}")
+
+    if status == 429 or status >= 500:
+        raise PowerCollectConnError(f"Server error: {status}, {code}, {message}")
+
+    raise PowerCollectRequestError(f"Unexpected response: {status}, {code}, {message}")
 
 
 class PowerCollectAPI:
