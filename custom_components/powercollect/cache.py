@@ -13,8 +13,15 @@ from .api import (
     PowerCollectConnError,
     PowerCollectDuplicateError,
     PowerCollectRequestError,
+    PowerCollectServerError,
 )
-from .const import DOMAIN, HEAD_RETRY_WARN_AFTER, MAX_CACHED_READINGS, STORAGE_VERSION
+from .const import (
+    DOMAIN,
+    HEAD_BLOCK_TIMEOUT,
+    HEAD_RETRY_BACKOFF,
+    MAX_CACHED_READINGS,
+    STORAGE_VERSION,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -60,6 +67,8 @@ class SubmissionCache:
         self._pending: list[dict[str, Any]] = []
         self._donated = 0
         self._head_retries = 0
+        self._head_blocked_since: float | None = None
+        self._head_retry_after: float = 0.0
         self._listeners: set[CALLBACK_TYPE] = set()
         self._lock = asyncio.Lock()
 
@@ -98,7 +107,7 @@ class SubmissionCache:
         self._pending.append({"meter_id": meter_id, "timestamp": timestamp, **fields})
         if len(self._pending) > MAX_CACHED_READINGS:
             del self._pending[: len(self._pending) - MAX_CACHED_READINGS]
-            _LOGGER.warning(
+            _LOGGER.debug(
                 "Submission cache is full (%s readings), dropping oldest reading",
                 MAX_CACHED_READINGS,
             )
@@ -110,6 +119,11 @@ class SubmissionCache:
         # queue up on the lock; this keeps flush tasks from piling up when
         # submissions fail slowly during an outage.
         if self._lock.locked():
+            return
+        if self._hass.loop.time() < self._head_retry_after:
+            # The head is known to be failing. Every incoming reading triggers a
+            # flush, so without this the same failing payload would be resent
+            # about once per second for as long as it stays stuck.
             return
         async with self._lock:
             donated_before = self._donated
@@ -139,30 +153,33 @@ class SubmissionCache:
                     _LOGGER.error(
                         "Dropping malformed cached reading (%s): %s", err, item
                     )
+                except PowerCollectServerError as err:
+                    # The server answered, so nothing is unreachable: it is
+                    # failing on this payload in particular. Retrying is still
+                    # worth it (the failure may be transient), but a reading the
+                    # server never accepts must not hold up the queue forever --
+                    # the readings behind it are worth more than this one.
+                    blocked_for = self._note_head_failure(err, item)
+                    if blocked_for < HEAD_BLOCK_TIMEOUT.total_seconds():
+                        break
+                    _LOGGER.error(
+                        "Server kept failing on this reading for %s, dropping it "
+                        "to unblock the %s reading(s) queued behind it (%s): %s",
+                        HEAD_BLOCK_TIMEOUT,
+                        len(self._pending) - 1,
+                        err,
+                        item,
+                    )
                 except (PowerCollectConnError, PowerCollectAuthError) as err:
                     # Server unreachable or rejecting the client as a whole:
                     # keep everything queued and retry on the next flush.
-                    self._head_retries += 1
-                    if self._head_retries == HEAD_RETRY_WARN_AFTER:
-                        _LOGGER.warning(
-                            "Reading has failed %s times and is blocking %s queued "
-                            "reading(s) behind it; donation is stalled until it "
-                            "succeeds (%s): %s",
-                            self._head_retries,
-                            len(self._pending) - 1,
-                            err,
-                            item,
-                        )
-                    else:
-                        _LOGGER.debug(
-                            "Submission failed, %s reading(s) remain cached: %s",
-                            len(self._pending),
-                            err,
-                        )
+                    self._note_head_failure(err, item)
                     break
                 else:
                     self._donated += 1
                 self._head_retries = 0
+                self._head_blocked_since = None
+                self._head_retry_after = 0.0
                 # The cap in async_add may drop head items while a submission
                 # is in flight; only pop if this item is still the head.
                 if self._pending and self._pending[0] is item:
@@ -171,6 +188,27 @@ class SubmissionCache:
             if self._donated != donated_before:
                 for listener in list(self._listeners):
                     listener()
+
+    @callback
+    def _note_head_failure(self, err: Exception, item: dict[str, Any]) -> float:
+        """Record a failed head submission, returning how long it has blocked."""
+        now = self._hass.loop.time()
+        if self._head_blocked_since is None:
+            self._head_blocked_since = now
+        self._head_retries += 1
+        self._head_retry_after = now + HEAD_RETRY_BACKOFF.total_seconds()
+
+        blocked_for = now - self._head_blocked_since
+        _LOGGER.debug(
+            "Reading has failed %s time(s) over %.0fs and is blocking %s queued "
+            "reading(s) behind it (%s): %s",
+            self._head_retries,
+            blocked_for,
+            len(self._pending) - 1,
+            err,
+            item,
+        )
+        return blocked_for
 
     @callback
     def _schedule_save(self) -> None:
