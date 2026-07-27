@@ -9,13 +9,16 @@ from homeassistant.core import (
     CALLBACK_TYPE,
     Event,
     EventStateChangedData,
+    EventStateReportedData,
     HomeAssistant,
     callback,
 )
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import (
     async_call_later,
     async_track_state_change_event,
+    async_track_state_report_event,
 )
 from homeassistant.util.unit_conversion import PowerConverter
 
@@ -27,7 +30,12 @@ from .api import (
 )
 from .cache import SubmissionCache, async_remove_cache
 from .config_flow import MeterListEntry
-from .const import BATCH_INTERVAL_MAX, BATCH_INTERVAL_MIN
+from .const import (
+    BATCH_INTERVAL_MAX,
+    BATCH_INTERVAL_MIN,
+    DEBOUNCE_DELAY,
+    DEBOUNCE_MAX_WAIT,
+)
 from .data import PowerCollectConfigEntry, PowerCollectData
 
 _LOGGER = logging.getLogger(__name__)
@@ -77,15 +85,19 @@ async def async_setup_entry(
 
     # Holds the active debounce timers for each meter to group rapid updates
     debounce_timers: dict[str, CALLBACK_TYPE] = {}
+    # Monotonic time the current debounce window opened, per meter
+    debounce_started: dict[str, float] = {}
     # Last timestamp submitted per meter, to skip same-second resubmissions
     # the server would reject as duplicates
     last_submitted: dict[str, str] = {}
 
     @callback
-    def state_handler(event: Event[EventStateChangedData]) -> None:
-        """Handle state changes for observed entities."""
-        entity_id = event.data.get("entity_id")
-        state = event.data.get("new_state")
+    def state_handler(
+        event: Event[EventStateChangedData] | Event[EventStateReportedData],
+    ) -> None:
+        """Handle state writes for observed entities."""
+        entity_id = event.data["entity_id"]
+        state = event.data["new_state"]
 
         if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
             return
@@ -103,6 +115,13 @@ async def async_setup_entry(
         meter_id = target_meter.meter_id
 
         # 2. DEBOUNCE: If a timer is already running for this meter, cancel it!
+        window_opened = debounce_started.setdefault(meter_id, hass.loop.time())
+        if hass.loop.time() - window_opened >= DEBOUNCE_MAX_WAIT:
+            # A meter whose entities write faster than DEBOUNCE_DELAY would
+            # otherwise reset the countdown forever and never submit anything.
+            # Let the timer that is already armed run out instead.
+            return
+
         if meter_id in debounce_timers:
             debounce_timers[meter_id]()  # Calling the unsubscribe function
 
@@ -111,6 +130,7 @@ async def async_setup_entry(
         def _collect_and_send(now: datetime) -> None:
             # Clear the timer record
             debounce_timers.pop(meter_id, None)
+            debounce_started.pop(meter_id, None)
 
             current_payload = {}
 
@@ -139,8 +159,11 @@ async def async_setup_entry(
                         elif d_class == "current":
                             current_payload["current"] = val
 
-                    except ValueError:
-                        pass  # Ignore non-numeric states
+                    except ValueError, HomeAssistantError:
+                        # Non-numeric state, or a unit PowerConverter does not
+                        # know. Skipping the entity keeps the rest of the
+                        # meter's snapshot submittable.
+                        _LOGGER.debug("Skipping unusable state for %s", e_id)
 
             if not current_payload:
                 return
@@ -159,8 +182,9 @@ async def async_setup_entry(
             # the reading survives (on disk) if the connection or the server is down.
             cache.async_add(meter_id, iso_timestamp, current_payload)
 
-        # Start the 0.1-second countdown timer
-        debounce_timers[meter_id] = async_call_later(hass, 0.1, _collect_and_send)
+        debounce_timers[meter_id] = async_call_later(
+            hass, DEBOUNCE_DELAY, _collect_and_send
+        )
 
     # Build the master list of entities to listen to
     entities_to_track = [
@@ -168,12 +192,23 @@ async def async_setup_entry(
     ]
 
     if entities_to_track:
-        unsubscribe = async_track_state_change_event(
-            hass,
-            entities_to_track,
-            state_handler,
+        entry.async_on_unload(
+            async_track_state_change_event(
+                hass,
+                entities_to_track,
+                state_handler,
+            )
         )
-        entry.async_on_unload(unsubscribe)
+        # A meter reporting an unchanged value (steady load, idle plug) only
+        # fires EVENT_STATE_REPORTED. Without this the donation stalls for as
+        # long as the reading happens to stay constant.
+        entry.async_on_unload(
+            async_track_state_report_event(
+                hass,
+                entities_to_track,
+                state_handler,
+            )
+        )
 
     # Queued readings are submitted as one batch per interval. The interval is drawn
     # anew every time so that installations do not drift into a shared tick and hit

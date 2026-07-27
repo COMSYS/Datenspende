@@ -32,6 +32,16 @@ class PowerCollectConnError(PowerCollectError):
     """Exception raised when there is a connection error."""
 
 
+class PowerCollectServerError(PowerCollectConnError):
+    """Exception raised when the server answered but failed to process the request.
+
+    Distinct from its parent because the server being reachable means a stalled
+    submission queue is caused by the request itself, not by an outage. Callers
+    can therefore give up on the offending payload without risking data loss
+    while the server is merely unreachable.
+    """
+
+
 class PowerCollectRequestError(PowerCollectError):
     """Exception raised for permanent request errors that a retry cannot fix."""
 
@@ -76,7 +86,7 @@ async def handle_api_error(response: aiohttp.ClientResponse) -> NoReturn:
         raise PowerCollectDuplicateError(f"Duplicate entry: {message}")
 
     if status == 500 and code == "internal_server_error":
-        raise PowerCollectConnError(f"Internal server error: {message}")
+        raise PowerCollectServerError(f"Internal server error: {message}")
 
     # AUTH errors
     if status == 400 and code == "password_too_short":
@@ -115,9 +125,22 @@ async def handle_api_error(response: aiohttp.ClientResponse) -> NoReturn:
     if status == 409 and code == "validation_email":
         raise PowerCollectAuthError(f"Email validation error: {message}")
 
-    raise PowerCollectConnError(
-        f"Failed to connect: {response.status}, {code}, {message}"
-    )
+    # The server answered, so this is not a connectivity problem. Only classify
+    # what a retry can actually fix as retryable: anything else must become a
+    # permanent error, otherwise a single unrecognised response blocks the head
+    # of the submission queue and stalls every reading behind it.
+    if status in (401, 403):
+        raise PowerCollectAuthError(f"Unauthorized: {status}, {code}, {message}")
+
+    # 429 is an explicit "come back later", so it stays a plain connection error
+    # that is retried for as long as it takes.
+    if status == 429:
+        raise PowerCollectConnError(f"Rate limited: {status}, {code}, {message}")
+
+    if status >= 500:
+        raise PowerCollectServerError(f"Server error: {status}, {code}, {message}")
+
+    raise PowerCollectRequestError(f"Unexpected response: {status}, {code}, {message}")
 
 
 def _parse_timestamp(timestamp: str) -> datetime:
