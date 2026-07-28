@@ -14,11 +14,13 @@ from .api import (
     PowerCollectDuplicateError,
     PowerCollectRequestError,
     PowerCollectServerError,
+    columnar_payload,
 )
 from .const import (
     DOMAIN,
     HEAD_BLOCK_TIMEOUT,
     HEAD_RETRY_BACKOFF,
+    MAX_BATCH_READINGS,
     MAX_CACHED_READINGS,
     STORAGE_VERSION,
 )
@@ -26,6 +28,15 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 SAVE_DELAY = 10
+
+
+def _is_submittable(reading: dict[str, Any]) -> bool:
+    """Return True if a reading can be encoded for the batch endpoint."""
+    try:
+        columnar_payload([reading])
+    except KeyError, TypeError, ValueError:
+        return False
+    return True
 
 
 class CacheData(TypedDict):
@@ -114,84 +125,106 @@ class SubmissionCache:
         self._schedule_save()
 
     async def async_flush(self) -> None:
-        """Submit queued readings oldest-first until empty or the server fails."""
+        """Submit queued readings oldest-first in batches until empty or the server fails."""
         # A running drain already picks up newly enqueued readings, so don't
         # queue up on the lock; this keeps flush tasks from piling up when
         # submissions fail slowly during an outage.
         if self._lock.locked():
             return
         if self._hass.loop.time() < self._head_retry_after:
-            # The head is known to be failing. Every incoming reading triggers a
-            # flush, so without this the same failing payload would be resent
-            # about once per second for as long as it stays stuck.
+            # The batch at the head is known to be failing, so retrying it right
+            # away would only repeat the same request against a server that is
+            # already struggling with it.
             return
         async with self._lock:
             donated_before = self._donated
             while self._pending:
-                item = self._pending[0]
+                batch = self._pending[:MAX_BATCH_READINGS]
+                unknown_meters: list[str] = []
                 try:
-                    await self._api.submit_data(
-                        meterId=item["meter_id"],
-                        timestamp=item["timestamp"],
-                        power=item.get("power"),
-                        energy=item.get("energy"),
-                        voltage=item.get("voltage"),
-                        current=item.get("current"),
-                    )
-                except PowerCollectDuplicateError:
-                    _LOGGER.debug("Server already has reading, dropping it: %s", item)
-                except PowerCollectRequestError as err:
-                    _LOGGER.error(
-                        "Dropping reading the server permanently rejects (%s): %s",
-                        err,
-                        item,
-                    )
+                    accepted, unknown_meters = await self._api.submit_batch(batch)
                 except (KeyError, TypeError, ValueError) as err:
                     # A reading restored from an older cache file can be missing
-                    # or malformed. Escaping here would abort every future flush
-                    # at the same head item and stall the donation for good.
+                    # fields or hold the wrong types, which already breaks
+                    # encoding the request body. Escaping here would abort every
+                    # future flush on the same batch and stall the donation for
+                    # good.
+                    if self._drop_malformed(batch, err):
+                        # Retry the rest of the batch without the bad readings.
+                        continue
                     _LOGGER.error(
-                        "Dropping malformed cached reading (%s): %s", err, item
+                        "Dropping %s reading(s) that cannot be encoded: %s",
+                        len(batch),
+                        err,
                     )
+                    accepted = 0
+                except (PowerCollectRequestError, PowerCollectDuplicateError) as err:
+                    # The server will reject this batch the same way every time, so
+                    # keeping it would block everything queued behind it. A duplicate
+                    # lands here too: the batch endpoint is idempotent, so readings it
+                    # already has are normally skipped rather than reported, and if it
+                    # does report them they are not worth retrying either.
+                    _LOGGER.error(
+                        "Dropping %s reading(s) the server permanently rejects: %s",
+                        len(batch),
+                        err,
+                    )
+                    accepted = 0
                 except PowerCollectServerError as err:
                     # The server answered, so nothing is unreachable: it is
-                    # failing on this payload in particular. Retrying is still
-                    # worth it (the failure may be transient), but a reading the
+                    # failing on this batch in particular. Retrying is still
+                    # worth it (the failure may be transient), but a batch the
                     # server never accepts must not hold up the queue forever --
-                    # the readings behind it are worth more than this one.
-                    blocked_for = self._note_head_failure(err, item)
+                    # the readings behind it are worth more than these.
+                    blocked_for = self._note_batch_failure(err, batch)
                     if blocked_for < HEAD_BLOCK_TIMEOUT.total_seconds():
                         break
                     _LOGGER.error(
-                        "Server kept failing on this reading for %s, dropping it "
-                        "to unblock the %s reading(s) queued behind it (%s): %s",
+                        "Server kept failing on this batch for %s, dropping its "
+                        "%s reading(s) to unblock the %s queued behind it: %s",
                         HEAD_BLOCK_TIMEOUT,
-                        len(self._pending) - 1,
+                        len(batch),
+                        len(self._pending) - len(batch),
                         err,
-                        item,
                     )
+                    accepted = 0
                 except (PowerCollectConnError, PowerCollectAuthError) as err:
                     # Server unreachable or rejecting the client as a whole:
                     # keep everything queued and retry on the next flush.
-                    self._note_head_failure(err, item)
+                    self._note_batch_failure(err, batch)
                     break
                 else:
-                    self._donated += 1
+                    self._donated += accepted
+
+                # The queue moved, so the head is no longer considered blocked.
                 self._head_retries = 0
                 self._head_blocked_since = None
                 self._head_retry_after = 0.0
-                # The cap in async_add may drop head items while a submission
-                # is in flight; only pop if this item is still the head.
-                if self._pending and self._pending[0] is item:
-                    del self._pending[0]
+
+                if unknown_meters:
+                    _LOGGER.warning(
+                        "Server does not know meter(s) %s, dropping their readings",
+                        ", ".join(unknown_meters),
+                    )
+
+                # Identity rather than slicing, because the cap in async_add may have
+                # dropped head items while the submission was in flight.
+                submitted = {id(item) for item in batch}
+                unknown = set(unknown_meters)
+                self._pending = [
+                    reading
+                    for reading in self._pending
+                    if id(reading) not in submitted
+                    and reading.get("meter_id") not in unknown
+                ]
             self._schedule_save()
             if self._donated != donated_before:
                 for listener in list(self._listeners):
                     listener()
 
     @callback
-    def _note_head_failure(self, err: Exception, item: dict[str, Any]) -> float:
-        """Record a failed head submission, returning how long it has blocked."""
+    def _note_batch_failure(self, err: Exception, batch: list[dict[str, Any]]) -> float:
+        """Record a failed batch submission, returning how long it has blocked."""
         now = self._hass.loop.time()
         if self._head_blocked_since is None:
             self._head_blocked_since = now
@@ -200,15 +233,35 @@ class SubmissionCache:
 
         blocked_for = now - self._head_blocked_since
         _LOGGER.debug(
-            "Reading has failed %s time(s) over %.0fs and is blocking %s queued "
-            "reading(s) behind it (%s): %s",
+            "Batch of %s reading(s) has failed %s time(s) over %.0fs and is "
+            "blocking %s queued reading(s) behind it: %s",
+            len(batch),
             self._head_retries,
             blocked_for,
-            len(self._pending) - 1,
+            len(self._pending) - len(batch),
             err,
-            item,
         )
         return blocked_for
+
+    @callback
+    def _drop_malformed(self, batch: list[dict[str, Any]], err: Exception) -> int:
+        """Drop readings of a batch that cannot be encoded; returns how many."""
+        malformed = [reading for reading in batch if not _is_submittable(reading)]
+        if not malformed:
+            # The batch failed to encode but no single reading is at fault, so
+            # there is nothing to single out and the caller has to decide.
+            return 0
+        _LOGGER.error(
+            "Dropping %s malformed cached reading(s) (%s): %s",
+            len(malformed),
+            err,
+            malformed,
+        )
+        dropped = {id(reading) for reading in malformed}
+        self._pending = [
+            reading for reading in self._pending if id(reading) not in dropped
+        ]
+        return len(malformed)
 
     @callback
     def _schedule_save(self) -> None:

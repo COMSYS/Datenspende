@@ -2,6 +2,7 @@
 
 from datetime import datetime
 import logging
+from random import uniform
 
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN, Platform, UnitOfPower
 from homeassistant.core import (
@@ -12,13 +13,12 @@ from homeassistant.core import (
     HomeAssistant,
     callback,
 )
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import (
     async_call_later,
     async_track_state_change_event,
     async_track_state_report_event,
-    async_track_time_interval,
 )
 from homeassistant.util.unit_conversion import PowerConverter
 
@@ -30,12 +30,54 @@ from .api import (
 )
 from .cache import SubmissionCache, async_remove_cache
 from .config_flow import MeterListEntry
-from .const import CACHE_FLUSH_INTERVAL, DEBOUNCE_DELAY, DEBOUNCE_MAX_WAIT
+from .const import (
+    BATCH_INTERVAL_MAX,
+    BATCH_INTERVAL_MIN,
+    DEBOUNCE_DELAY,
+    DEBOUNCE_MAX_WAIT,
+)
 from .data import PowerCollectConfigEntry, PowerCollectData
 
 _LOGGER = logging.getLogger(__name__)
 
 _PLATFORMS: list[Platform] = [Platform.SENSOR]
+
+
+@callback
+def _build_payload(hass: HomeAssistant, entity_ids: list[str]) -> dict[str, float]:
+    """Build a reading from the current states of a meter's entities."""
+    payload: dict[str, float] = {}
+
+    for e_id in entity_ids:
+        state_obj = hass.states.get(e_id)
+        if state_obj is None or state_obj.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+            continue
+
+        try:
+            val = float(state_obj.state)
+            d_class = state_obj.attributes.get("device_class")
+
+            if d_class == "power":
+                raw_unit = state_obj.attributes.get(
+                    "unit_of_measurement", UnitOfPower.WATT
+                )
+                payload["power"] = PowerConverter.convert(
+                    val, raw_unit, UnitOfPower.WATT
+                )
+            elif d_class == "energy":
+                payload["energy"] = val
+            elif d_class == "voltage":
+                payload["voltage"] = val
+            elif d_class == "current":
+                payload["current"] = val
+
+        except ValueError, HomeAssistantError:
+            # Non-numeric state, or a unit PowerConverter does not know.
+            # Skipping the entity keeps the rest of the meter's snapshot
+            # submittable.
+            _LOGGER.debug("Skipping unusable state for %s", e_id)
+
+    return payload
 
 
 async def async_setup_entry(
@@ -50,14 +92,15 @@ async def async_setup_entry(
         session=async_get_clientsession(hass),
     )
 
+    # refresh so the stored client ID does not short-circuit the request: the
+    # point here is to find out whether the API key still works.
     try:
-        await api.get_client_id()
+        await api.get_client_id(refresh=True)
     except PowerCollectAuthError as e:
         _LOGGER.error("Authentication error: %s", e)
         return False
     except PowerCollectConnError as e:
-        _LOGGER.error("Connection error: %s", e)
-        return False
+        raise ConfigEntryNotReady(f"Cannot connect to PowerCollect: {e}") from e
 
     # Readings that could not be submitted (offline/server down) wait here
     # and are resubmitted once the server is reachable again.
@@ -66,11 +109,6 @@ async def async_setup_entry(
 
     entry.runtime_data = PowerCollectData(api=api, cache=cache)
     await hass.config_entries.async_forward_entry_setups(entry, _PLATFORMS)
-
-    if cache.has_pending:
-        entry.async_create_background_task(
-            hass, cache.async_flush(), name="powercollect_flush_restored"
-        )
 
     meters = [
         MeterListEntry(
@@ -132,38 +170,9 @@ async def async_setup_entry(
             debounce_timers.pop(meter_id, None)
             debounce_started.pop(meter_id, None)
 
-            current_payload = {}
-
-            # Loop through ALL entities assigned to this meter to build a complete snapshot
-            for e_id in target_meter.entity_ids:
-                state_obj = hass.states.get(e_id)
-                if state_obj and state_obj.state not in (
-                    STATE_UNAVAILABLE,
-                    STATE_UNKNOWN,
-                ):
-                    try:
-                        val = float(state_obj.state)
-                        d_class = state_obj.attributes.get("device_class")
-
-                        if d_class == "power":
-                            raw_unit = state_obj.attributes.get(
-                                "unit_of_measurement", UnitOfPower.WATT
-                            )
-                            current_payload["power"] = PowerConverter.convert(
-                                val, raw_unit, UnitOfPower.WATT
-                            )
-                        elif d_class == "energy":
-                            current_payload["energy"] = val
-                        elif d_class == "voltage":
-                            current_payload["voltage"] = val
-                        elif d_class == "current":
-                            current_payload["current"] = val
-
-                    except ValueError, HomeAssistantError:
-                        # Non-numeric state, or a unit PowerConverter does not
-                        # know. Skipping the entity keeps the rest of the
-                        # meter's snapshot submittable.
-                        _LOGGER.debug("Skipping unusable state for %s", e_id)
+            # All of the meter's entities are read, not just the one that
+            # fired, so that every reading is a complete snapshot.
+            current_payload = _build_payload(hass, target_meter.entity_ids)
 
             if not current_payload:
                 return
@@ -177,13 +186,10 @@ async def async_setup_entry(
                 return
             last_submitted[meter_id] = iso_timestamp
 
-            # 4. Queue the reading and drain the queue in the background.
-            # Enqueueing first means the reading survives (on disk) even if
-            # the internet connection or the server is down right now.
+            # 4. Queue the reading. The queue is drained by the batch timer below,
+            # so a reading never causes a request of its own. Enqueueing also means
+            # the reading survives (on disk) if the connection or the server is down.
             cache.async_add(meter_id, iso_timestamp, current_payload)
-            entry.async_create_background_task(
-                hass, cache.async_flush(), name=f"powercollect_push_{meter_id}"
-            )
 
         debounce_timers[meter_id] = async_call_later(
             hass, DEBOUNCE_DELAY, _collect_and_send
@@ -213,14 +219,33 @@ async def async_setup_entry(
             )
         )
 
-    # Fallback retry so cached readings are also submitted during quiet
-    # periods when no new state changes trigger a flush.
-    async def _periodic_flush(now: datetime) -> None:
-        await cache.async_flush()
+    # Queued readings are submitted as one batch per interval. The interval is drawn
+    # anew every time so that installations do not drift into a shared tick and hit
+    # the server in bursts.
+    cancel_flush: CALLBACK_TYPE | None = None
 
-    entry.async_on_unload(
-        async_track_time_interval(hass, _periodic_flush, CACHE_FLUSH_INTERVAL)
-    )
+    async def _flush(now: datetime) -> None:
+        nonlocal cancel_flush
+        cancel_flush = None
+        await cache.async_flush()
+        _schedule_flush(uniform(BATCH_INTERVAL_MIN, BATCH_INTERVAL_MAX))
+
+    @callback
+    def _schedule_flush(delay: float) -> None:
+        nonlocal cancel_flush
+        cancel_flush = async_call_later(hass, delay, _flush)
+
+    # Readings restored from disk are submitted by the first flush rather than right
+    # away, and that first delay covers the whole interval, so that many installations
+    # restarting at once do not all submit at the same moment.
+    _schedule_flush(uniform(0, BATCH_INTERVAL_MAX))
+
+    @callback
+    def _cancel_flush() -> None:
+        if cancel_flush is not None:
+            cancel_flush()
+
+    entry.async_on_unload(_cancel_flush)
 
     # Clean up any timers if the integration is unloaded
     @callback

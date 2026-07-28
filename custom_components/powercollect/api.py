@@ -4,14 +4,24 @@ This module provides the PowerCollectAPI class for interacting with the PowerCol
 including device registration and power data submission.
 """
 
+import asyncio
+from datetime import datetime
+from functools import partial
+import gzip
+import json
 import logging
-from typing import NoReturn
+from typing import Any, NoReturn
 
 import aiohttp
 
 _LOGGER = logging.getLogger(__name__)
 
 POWERCOLLECT_BASE_URL = "https://datenspende.comsys.rwth-aachen.de"
+
+MEASUREMENT_FIELDS = ("power", "energy", "voltage", "current")
+
+# Below this size the gzip header and trailer cost more than the compression saves.
+GZIP_MIN_BYTES = 1024
 
 
 class PowerCollectError(Exception):
@@ -133,6 +143,46 @@ async def handle_api_error(response: aiohttp.ClientResponse) -> NoReturn:
     raise PowerCollectRequestError(f"Unexpected response: {status}, {code}, {message}")
 
 
+def _parse_timestamp(timestamp: str) -> datetime:
+    """Parse a timestamp as written by the cache."""
+    return datetime.fromisoformat(timestamp)
+
+
+def columnar_payload(readings: list[dict[str, Any]]) -> dict[str, Any]:
+    """Group readings per meter into parallel arrays for the batch endpoint.
+
+    Instead of repeating the meter ID and a full timestamp for every reading, each meter
+    carries one array of second offsets from a shared base timestamp plus one array per
+    measurement. A meter that has no value for a channel at some index gets a None there,
+    so every channel array stays aligned with the offsets.
+    """
+    base = _parse_timestamp(readings[0]["timestamp"])
+    meters: dict[str, dict[str, Any]] = {}
+
+    for reading in readings:
+        meter = meters.setdefault(
+            reading["meter_id"], {"id": reading["meter_id"], "dt": []}
+        )
+        index = len(meter["dt"])
+        meter["dt"].append(
+            int((_parse_timestamp(reading["timestamp"]) - base).total_seconds())
+        )
+        for field in MEASUREMENT_FIELDS:
+            if (value := reading.get(field)) is None:
+                continue
+            column = meter.setdefault(field, [])
+            column.extend([None] * (index - len(column)))
+            column.append(value)
+
+    # Channels whose last readings carried no value still have to match the offsets.
+    for meter in meters.values():
+        for field in MEASUREMENT_FIELDS:
+            if (column := meter.get(field)) is not None:
+                column.extend([None] * (len(meter["dt"]) - len(column)))
+
+    return {"t0": readings[0]["timestamp"], "meters": list(meters.values())}
+
+
 class PowerCollectAPI:
     """Client for interacting with the PowerCollect API."""
 
@@ -158,6 +208,9 @@ class PowerCollectAPI:
         )
 
         self.timeout = aiohttp.ClientTimeout(total=5)  # Set a timeout for API requests
+        # A batch carries up to a few thousand readings, so it needs more room than the
+        # small request/response endpoints above.
+        self.batch_timeout = aiohttp.ClientTimeout(total=30)
 
     @property
     def _api_headers(self) -> dict[str, str]:
@@ -166,13 +219,18 @@ class PowerCollectAPI:
             raise PowerCollectAuthError("API key is not set")
         return {"x-api-key": self.api_key}
 
-    async def get_client_id(self) -> str:
-        """Get the client ID associated with the API key."""
+    async def get_client_id(self, refresh: bool = False) -> str:
+        """Get the client ID associated with the API key.
+
+        Pass refresh to always ask the server. That is what makes this a check of
+        the API key itself; without it a caller that already knows the client ID
+        gets it back without a request ever being made.
+        """
 
         if self.api_key is None:
             raise PowerCollectAuthError("API key is not set")
 
-        if self.client_id is not None:
+        if self.client_id is not None and not refresh:
             return self.client_id
 
         url = f"{self.base_url}/clients"
@@ -237,6 +295,9 @@ class PowerCollectAPI:
         if model is not None:
             payload["model"] = model
 
+        if not payload:
+            raise PowerCollectRequestError("No meter details to update")
+
         try:
             async with self.session.patch(
                 url, headers=self._api_headers, json=payload, timeout=self.timeout
@@ -295,6 +356,49 @@ class PowerCollectAPI:
             ) as response:
                 if response.status == 201:
                     return
+                await handle_api_error(response)
+        except (aiohttp.ClientError, TimeoutError) as e:
+            raise PowerCollectConnError(f"Connection error: {e}") from e
+
+    @staticmethod
+    async def _compress(body: bytes) -> bytes:
+        """Compress in the executor, so a large batch never blocks the event loop."""
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, partial(gzip.compress, body, 6))
+
+    async def submit_batch(
+        self, readings: list[dict[str, Any]]
+    ) -> tuple[int, list[str]]:
+        """Submit readings for any number of meters in a single request.
+
+        Returns the number of newly stored readings and the IDs of meters the server does
+        not know. Submission is idempotent, so readings the server already has are silently
+        skipped and simply not counted.
+        """
+        if not readings:
+            return 0, []
+
+        url = f"{self.base_url}/clients/{self.client_id}/meters/batch"
+        headers = {**self._api_headers, "Content-Type": "application/json"}
+
+        body = json.dumps(columnar_payload(readings), separators=(",", ":")).encode()
+        if len(body) >= GZIP_MIN_BYTES:
+            # Batches are long runs of similar numbers under repeated keys, which is
+            # what gzip is good at. TLS already provides the encryption; this is purely
+            # about how much goes over the wire.
+            body = await self._compress(body)
+            headers["Content-Encoding"] = "gzip"
+
+        try:
+            async with self.session.post(
+                url,
+                data=body,
+                headers=headers,
+                timeout=self.batch_timeout,
+            ) as response:
+                if response.status == 201:
+                    data = await response.json(content_type=None)
+                    return data.get("accepted", 0), data.get("unknownMeters", [])
                 await handle_api_error(response)
         except (aiohttp.ClientError, TimeoutError) as e:
             raise PowerCollectConnError(f"Connection error: {e}") from e
@@ -379,6 +483,9 @@ class PowerCollectAPI:
         """Create a new API key for the current user."""
         if self.session_token is None:
             raise PowerCollectAuthError("No user is currently signed in")
+
+        if self.client_id is None:
+            raise PowerCollectRequestError("Client ID is not set")
 
         url = f"{self.base_url}/web/auth/api-key/create"
         headers = {**self.web_header, "Authorization": f"Bearer {self.session_token}"}
