@@ -577,11 +577,11 @@ class PowerCollectConfigFlow(PowerCollectBaseFlow, ConfigFlow, domain=DOMAIN):
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Handle Step 1: Entry menu for Sign Up, Sign In, or API Key."""
+        """Handle Step 1: Entry menu for Sign Up or Sign In."""
         self.context["title_placeholders"] = {"name": NAME}
         return self.async_show_menu(
             step_id="user",
-            menu_options=["signup", "signin", "api_key"],
+            menu_options=["signup", "signin"],
             description_placeholders={"name": NAME},
         )
 
