@@ -1,0 +1,14 @@
+# Local Home Assistant dev instance for the powercollect integration.
+# Uses the official Home Assistant container image; see README.md ("Development").
+services:
+  homeassistant:
+    image: ghcr.io/home-assistant/home-assistant:stable
+    container_name: powercollect-ha-dev
+    restart: unless-stopped
+    # Host networking so HA can reach devices on your LAN (modbus, mDNS, ...).
+    network_mode: host
+    volumes:
+      - ./config:/config
+      - ./custom_components:/config/custom_components:ro
+    environment:
+      - TZ=${TZ:-UTC}

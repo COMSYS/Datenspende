@@ -1,0 +1,20 @@
+# Home Assistant configuration for local development of the powercollect integration.
+# Do not put personal settings here; use config/packages/ (gitignored) instead.
+
+homeassistant:
+  # Every *.yaml in config/packages/ is loaded as a package. Use it for your own
+  # devices (e.g. a modbus meter), credentials, etc. These files are not committed.
+  packages: !include_dir_named packages
+
+# Loads the default set of integrations.
+default_config:
+
+# Demo devices, including power and energy sensors, so the config flow has
+# something to select without any real hardware.
+# Comment this out if you use your own devices from config/packages/.
+demo:
+
+logger:
+  default: info
+  logs:
+    custom_components.powercollect: debug

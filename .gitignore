@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Home Assistant dev instance: everything in config/ is runtime state,
+# except the shared configuration.yaml.
+/config/*
+!/config/configuration.yaml
+!/config/packages/
+/config/packages/*
+!/config/packages/.gitkeep
+
+# Local overrides for compose.yaml (HA_VERSION, TZ)
+.env
