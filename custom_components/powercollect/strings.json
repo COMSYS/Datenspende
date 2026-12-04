@@ -165,7 +165,7 @@
         },
         "step": {
           "init": {
-            "description": "The server does not accept {title}, so no new readings are donated. This happens when this meter was deleted in the web dashboard.",
+            "description": "The server does not accept the meter {meter}, so no new readings are donated. This happens when this meter was deleted in the web dashboard.",
             "menu_options": {
               "remove": "Remove the meter from the integration"
             },
