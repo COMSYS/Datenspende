@@ -1,0 +1,275 @@
+{
+    "config": {
+        "abort": {
+            "already_configured": "Gerät ist bereits konfiguriert",
+            "cannot_connect": "Verbindung fehlgeschlagen",
+            "invalid_auth": "Ungültige Authentifizierung",
+            "no_configured_items": "Einrichtung abgebrochen: Für diese Integration muss mindestens ein Hardware-Gerät ausgewählt oder ein benutzerdefiniertes Messgerät erstellt werden.",
+            "unknown": "Unerwarteter Fehler"
+        },
+        "error": {
+            "at_least_one_entity_required": "Wähle mindestens eine Entität aus (Leistung, Energie oder Spannung).",
+            "cannot_connect": "Verbindung fehlgeschlagen",
+            "consent_required": "Für die Registrierung ist die Zustimmung zur Teilnahme und zur Datenspende erforderlich.",
+            "email_taken": "E-Mail-Adresse bereits vergeben",
+            "invalid_auth": "Ungültige Authentifizierung",
+            "invalid_email": "Ungültige E-Mail-Adresse",
+            "invalid_secret": "Ungültiger Registrierungs-Code",
+            "invalid_username": "Ungültiger Benutzername",
+            "name_already_exists": "Es gibt bereits ein benutzerdefiniertes Messgerät mit diesem Namen.",
+            "no_entities_selected": "Weise mindestens eine Entität zu.",
+            "password_too_long": "Passwort zu lang",
+            "password_too_short": "Passwort zu kurz",
+            "unknown": "Unerwarteter Fehler",
+            "username_taken": "Benutzername bereits vergeben",
+            "username_too_long": "Benutzername zu lang",
+            "username_too_short": "Benutzername zu kurz"
+        },
+        "step": {
+            "create_manual_meter": {
+                "data": {
+                    "current_entity": "Stromstärke-Entität",
+                    "energy_entity": "Energie-Entität",
+                    "meter_name": "Name des Messgeräts",
+                    "power_entity": "Leistungs-Entität",
+                    "voltage_entity": "Spannungs-Entität"
+                },
+                "description": "Fasse einzelne Entitäten zu einem benutzerdefinierten Messgerät zusammen.",
+                "title": "Benutzerdefiniertes Messgerät erstellen"
+            },
+            "custom_meters_overview": {
+                "description": "Wähle eine Aktion, um benutzerdefinierte Messgeräte zu verwalten.",
+                "menu_options": {
+                    "create_manual_meter": "Neues benutzerdefiniertes Messgerät erstellen",
+                    "main_menu": "Zurück zum Hauptmenü",
+                    "select_delete_custom_meter": "Benutzerdefiniertes Messgerät löschen",
+                    "select_edit_custom_meter": "Benutzerdefiniertes Messgerät bearbeiten oder löschen"
+                },
+                "title": "Übersicht benutzerdefinierte Messgeräte"
+            },
+            "device_selection": {
+                "data": {
+                    "observed_devices": "Zu überwachende Geräte"
+                },
+                "description": "Wähle die Geräte aus, deren Daten an {name} gespendet werden sollen.",
+                "title": "Hardware-Geräte"
+            },
+            "edit_custom_meter": {
+                "data": {
+                    "current_entity": "Stromstärke-Entität",
+                    "energy_entity": "Energie-Entität",
+                    "meter_name": "Name des Messgeräts",
+                    "power_entity": "Leistungs-Entität",
+                    "voltage_entity": "Spannungs-Entität"
+                },
+                "description": "Passe dieses benutzerdefinierte Messgerät an.",
+                "title": "Benutzerdefiniertes Messgerät konfigurieren"
+            },
+            "household": {
+                "data": {
+                    "country": "Land",
+                    "household_title": "Name des Haushalts",
+                    "number_inhabitants": "Anzahl der Bewohner",
+                    "zip": "Postleitzahl"
+                },
+                "description": "Gib bitte die folgenden Angaben zum Haushalt an.\n*Angaben, die nicht geteilt werden sollen, können leer bleiben.*",
+                "title": "Haushalt erstellen"
+            },
+            "household_selection": {
+                "data": {
+                    "household": "Haushalt"
+                },
+                "description": "Zum {name}-Konto gibt es bereits Haushalte. Wähle den Haushalt, zu dem diese Home-Assistant-Instanz gehört, oder erstelle einen neuen.",
+                "title": "Haushalt auswählen"
+            },
+            "main_menu": {
+                "description": "Lege zu Beginn fest, was überwacht werden soll.\nWähle Geräte, die Home Assistant direkt bereitstellt, oder fasse mehrere Entitäten zu einem benutzerdefinierten Messgerät zusammen.",
+                "menu_options": {
+                    "custom_meters_overview": "Benutzerdefinierte Messgeräte verwalten",
+                    "device_selection": "Hardware-Geräte auswählen",
+                    "finish_flow": "Einrichtung abschließen"
+                },
+                "title": "Konfigurationsmenü"
+            },
+            "select_delete_custom_meter": {
+                "data": {
+                    "selected_meter": "Zu löschendes Messgerät"
+                },
+                "description": "Wähle das benutzerdefinierte Messgerät aus, das gelöscht werden soll.",
+                "title": "Benutzerdefiniertes Messgerät löschen"
+            },
+            "select_edit_custom_meter": {
+                "data": {
+                    "selected_meter": "Messgerät auswählen"
+                },
+                "description": "Wähle das benutzerdefinierte Messgerät aus, das bearbeitet oder gelöscht werden soll.",
+                "title": "Benutzerdefiniertes Messgerät bearbeiten"
+            },
+            "signin": {
+                "data": {
+                    "password": "Passwort",
+                    "username": "Benutzername"
+                },
+                "description": "Anmeldung mit einem bestehenden {name}-Konto.",
+                "title": "Anmelden"
+            },
+            "signup": {
+                "data": {
+                    "consent": "Ich möchte teilnehmen und meine Daten spenden",
+                    "email": "E-Mail",
+                    "password": "Passwort",
+                    "username": "Benutzername"
+                },
+                "data_description": {
+                    "consent": "Für die Erstellung eines Kontos ist die Zustimmung zur Teilnahme und zur Datenspende erforderlich."
+                },
+                "description": "Erstelle ein neues {name}-Konto, um loszulegen.",
+                "sections": {
+                    "advanced_options": {
+                        "data": {
+                            "secret": "Registrierungs-Code"
+                        },
+                        "description": "Falls ein Registrierungs-Code vorhanden ist, kann er hier eingegeben werden.",
+                        "name": "Erweiterte Optionen"
+                    }
+                },
+                "title": "Registrieren"
+            },
+            "user": {
+                "description": "Wähle aus, wie {name} eingerichtet werden soll.",
+                "menu_options": {
+                    "signin": "Anmelden",
+                    "signup": "Registrieren"
+                },
+                "title": "COMSYS Datenspende einrichten"
+            }
+        }
+    },
+    "entity": {
+        "sensor": {
+            "donated_data_points": {
+                "name": "Gespendete Datenpunkte"
+            }
+        }
+    },
+    "issues": {
+        "rejected_client": {
+            "fix_flow": {
+                "abort": {
+                    "entry_not_found": "Die Integration wurde bereits entfernt."
+                },
+                "step": {
+                    "init": {
+                        "description": "Der Server akzeptiert {title} nicht, daher werden keine neuen Messwerte gespendet. Das passiert, wenn diese Integration bzw. dieser Client, der zugehörige Haushalt oder das Konto im Web-Dashboard gelöscht wurde.",
+                        "menu_options": {
+                            "remove": "Integration entfernen"
+                        },
+                        "title": "{title} wird vom Server nicht mehr akzeptiert"
+                    }
+                }
+            },
+            "title": "{title} wird vom Server nicht mehr akzeptiert"
+        },
+        "unknown_meter": {
+            "fix_flow": {
+                "abort": {
+                    "meter_not_found": "Das Messgerät ist nicht mehr Teil der Integration."
+                },
+                "step": {
+                    "init": {
+                        "description": "Der Server akzeptiert das Messgerät {meter} nicht, daher werden keine neuen Messwerte gespendet. Das passiert, wenn dieses Messgerät im Web-Dashboard gelöscht wurde.",
+                        "menu_options": {
+                            "remove": "Messgerät aus der Integration entfernen"
+                        },
+                        "title": "Messgerät {meter} ist dem Server unbekannt"
+                    }
+                }
+            },
+            "title": "Messgerät {meter} ist dem Server unbekannt"
+        }
+    },
+    "options": {
+        "abort": {
+            "no_configured_items": "Konfiguration abgebrochen: Eine leere Konfiguration kann nicht gespeichert werden."
+        },
+        "error": {
+            "at_least_one_entity_required": "Wähle mindestens eine Entität aus (Leistung, Energie oder Spannung).",
+            "cannot_connect": "Verbindung fehlgeschlagen",
+            "invalid_auth": "Ungültige Authentifizierung",
+            "name_already_exists": "Es gibt bereits ein benutzerdefiniertes Messgerät mit diesem Namen.",
+            "no_entities_selected": "Weise mindestens eine Entität zu.",
+            "unknown": "Unerwarteter Fehler"
+        },
+        "step": {
+            "create_manual_meter": {
+                "data": {
+                    "current_entity": "Stromstärke-Entität zuweisen",
+                    "energy_entity": "Energie-Entität zuweisen",
+                    "meter_name": "Name des Messgeräts",
+                    "power_entity": "Leistungs-Entität zuweisen",
+                    "voltage_entity": "Spannungs-Entität zuweisen"
+                },
+                "description": "Fasse einzelne Entitäten zu einem benutzerdefinierten Messgerät zusammen.",
+                "title": "Benutzerdefiniertes Messgerät erstellen"
+            },
+            "custom_meters_overview": {
+                "description": "Wähle eine Aktion, um benutzerdefinierte Messgeräte zu verwalten.",
+                "menu_options": {
+                    "create_manual_meter": "Neues benutzerdefiniertes Messgerät erstellen",
+                    "main_menu": "Zurück zum Hauptmenü",
+                    "select_delete_custom_meter": "Benutzerdefiniertes Messgerät löschen",
+                    "select_edit_custom_meter": "Benutzerdefiniertes Messgerät bearbeiten"
+                },
+                "title": "Übersicht benutzerdefinierte Messgeräte"
+            },
+            "device_selection": {
+                "data": {
+                    "observed_devices": "Zu überwachende Geräte"
+                },
+                "description": "Wähle die physischen Geräte aus, deren Daten an COMSYS Datenspende gespendet werden sollen.",
+                "title": "Physische Geräte"
+            },
+            "edit_custom_meter": {
+                "data": {
+                    "current_entity": "Stromstärke-Entität",
+                    "energy_entity": "Energie-Entität",
+                    "meter_name": "Name des Messgeräts",
+                    "power_entity": "Leistungs-Entität",
+                    "voltage_entity": "Spannungs-Entität"
+                },
+                "description": "Passe dieses benutzerdefinierte Messgerät an.",
+                "title": "Benutzerdefiniertes Messgerät konfigurieren"
+            },
+            "main_menu": {
+                "description": "Passe die Einrichtung der COMSYS-Datenspende-Integration an.",
+                "menu_options": {
+                    "custom_meters_overview": "Benutzerdefinierte Messgeräte verwalten",
+                    "device_selection": "Physische Geräte verwalten",
+                    "finish_flow": "Einrichtung abschließen"
+                },
+                "title": "Konfiguration aktualisieren"
+            },
+            "select_delete_custom_meter": {
+                "data": {
+                    "selected_meter": "Zu löschendes Messgerät"
+                },
+                "description": "Wähle das benutzerdefinierte Messgerät aus, das gelöscht werden soll.",
+                "title": "Benutzerdefiniertes Messgerät löschen"
+            },
+            "select_edit_custom_meter": {
+                "data": {
+                    "selected_meter": "Messgerät auswählen"
+                },
+                "description": "Wähle das benutzerdefinierte Messgerät aus, das bearbeitet werden soll.",
+                "title": "Benutzerdefiniertes Messgerät bearbeiten"
+            }
+        }
+    },
+    "selector": {
+        "household": {
+            "options": {
+                "new_household": "Neuen Haushalt erstellen"
+            }
+        }
+    }
+}
