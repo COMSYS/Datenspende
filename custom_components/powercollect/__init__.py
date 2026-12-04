@@ -13,7 +13,12 @@ from homeassistant.core import (
     HomeAssistant,
     callback,
 )
-from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
+from homeassistant.exceptions import (
+    ConfigEntryError,
+    ConfigEntryNotReady,
+    HomeAssistantError,
+)
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import (
     async_call_later,
@@ -33,14 +38,72 @@ from .config_flow import MeterListEntry
 from .const import (
     BATCH_INTERVAL_MAX,
     BATCH_INTERVAL_MIN,
+    CONF_ORPHANED_METERS,
     DEBOUNCE_DELAY,
     DEBOUNCE_MAX_WAIT,
+    DOMAIN,
 )
 from .data import PowerCollectConfigEntry, PowerCollectData
 
 _LOGGER = logging.getLogger(__name__)
 
 _PLATFORMS: list[Platform] = [Platform.SENSOR]
+
+
+def _unknown_meter_issue_prefix(entry_id: str) -> str:
+    return f"unknown_meter_{entry_id}_"
+
+
+def _rejected_client_issue_id(entry_id: str) -> str:
+    return f"rejected_client_{entry_id}"
+
+
+@callback
+def _async_create_rejected_client_issue(
+    hass: HomeAssistant, entry: PowerCollectConfigEntry
+) -> None:
+    """Show that the server rejects the client, offering to remove the integration.
+
+    Deactivating a client, its household or the whole account deletes the client's
+    API keys, so all of them end up here.
+    """
+    ir.async_create_issue(
+        hass,
+        DOMAIN,
+        _rejected_client_issue_id(entry.entry_id),
+        is_fixable=True,
+        is_persistent=False,
+        severity=ir.IssueSeverity.ERROR,
+        translation_key="rejected_client",
+        translation_placeholders={"title": entry.title},
+        data={"entry_id": entry.entry_id},
+    )
+
+
+@callback
+def _async_sync_unknown_meter_issues(
+    hass: HomeAssistant, entry_id: str, orphaned_meters: list[MeterListEntry]
+) -> None:
+    """Show one repair issue per orphaned meter, and none for any other meter."""
+    prefix = _unknown_meter_issue_prefix(entry_id)
+    wanted = {prefix + meter.meter_id: meter for meter in orphaned_meters}
+
+    for domain, issue_id in list(ir.async_get(hass).issues):
+        if domain == DOMAIN and issue_id.startswith(prefix) and issue_id not in wanted:
+            ir.async_delete_issue(hass, DOMAIN, issue_id)
+
+    for issue_id, meter in wanted.items():
+        ir.async_create_issue(
+            hass,
+            DOMAIN,
+            issue_id,
+            is_fixable=True,
+            is_persistent=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key="unknown_meter",
+            translation_placeholders={"meter": meter.name},
+            data={"entry_id": entry_id, "meter_id": meter.meter_id},
+        )
 
 
 @callback
@@ -97,18 +160,11 @@ async def async_setup_entry(
     try:
         await api.get_client_id(refresh=True)
     except PowerCollectAuthError as e:
-        _LOGGER.error("Authentication error: %s", e)
-        return False
+        _async_create_rejected_client_issue(hass, entry)
+        raise ConfigEntryError(f"PowerCollect rejected the API key: {e}") from e
     except PowerCollectConnError as e:
         raise ConfigEntryNotReady(f"Cannot connect to PowerCollect: {e}") from e
-
-    # Readings that could not be submitted (offline/server down) wait here
-    # and are resubmitted once the server is reachable again.
-    cache = SubmissionCache(hass, entry.entry_id, api)
-    await cache.async_load()
-
-    entry.runtime_data = PowerCollectData(api=api, cache=cache)
-    await hass.config_entries.async_forward_entry_setups(entry, _PLATFORMS)
+    ir.async_delete_issue(hass, DOMAIN, _rejected_client_issue_id(entry.entry_id))
 
     meters = [
         MeterListEntry(
@@ -120,6 +176,45 @@ async def async_setup_entry(
         )
         for m in entry.data.get("meters", [])
     ]
+
+    # Meters the server no longer knows. Nothing is collected for them until the
+    # user re-registers or removes them through the repair issue.
+    orphaned = set(entry.data.get(CONF_ORPHANED_METERS, [])) & {
+        meter.meter_id for meter in meters
+    }
+    _async_sync_unknown_meter_issues(
+        hass, entry.entry_id, [m for m in meters if m.meter_id in orphaned]
+    )
+
+    @callback
+    def _meter_unknown(meter_id: str) -> None:
+        if meter_id in orphaned or meter_id not in {m.meter_id for m in meters}:
+            return
+        _LOGGER.warning(
+            "PowerCollect does not know meter %s anymore, stopped collecting its "
+            "readings",
+            meter_id,
+        )
+        orphaned.add(meter_id)
+        hass.config_entries.async_update_entry(
+            entry, data={**entry.data, CONF_ORPHANED_METERS: sorted(orphaned)}
+        )
+        _async_sync_unknown_meter_issues(
+            hass, entry.entry_id, [m for m in meters if m.meter_id in orphaned]
+        )
+
+    @callback
+    def _auth_rejected() -> None:
+        _LOGGER.warning("PowerCollect keeps rejecting the API key")
+        _async_create_rejected_client_issue(hass, entry)
+
+    # Readings that could not be submitted (offline/server down) wait here
+    # and are resubmitted once the server is reachable again.
+    cache = SubmissionCache(hass, entry.entry_id, api, _meter_unknown, _auth_rejected)
+    await cache.async_load()
+
+    entry.runtime_data = PowerCollectData(api=api, cache=cache)
+    await hass.config_entries.async_forward_entry_setups(entry, _PLATFORMS)
 
     # Holds the active debounce timers for each meter to group rapid updates
     debounce_timers: dict[str, CALLBACK_TYPE] = {}
@@ -147,7 +242,7 @@ async def async_setup_entry(
                 target_meter = meter_entry
                 break
 
-        if not target_meter:
+        if not target_meter or target_meter.meter_id in orphaned:
             return
 
         meter_id = target_meter.meter_id
@@ -262,11 +357,15 @@ async def async_unload_entry(
     hass: HomeAssistant, entry: PowerCollectConfigEntry
 ) -> bool:
     """Unload a config entry."""
-    return await hass.config_entries.async_unload_platforms(entry, _PLATFORMS)
+    if unloaded := await hass.config_entries.async_unload_platforms(entry, _PLATFORMS):
+        await entry.runtime_data.cache.async_save()
+    return unloaded
 
 
 async def async_remove_entry(
     hass: HomeAssistant, entry: PowerCollectConfigEntry
 ) -> None:
-    """Delete the cached readings when the config entry is removed."""
+    """Delete the cached readings and repair issues when the config entry is removed."""
     await async_remove_cache(hass, entry.entry_id)
+    _async_sync_unknown_meter_issues(hass, entry.entry_id, [])
+    ir.async_delete_issue(hass, DOMAIN, _rejected_client_issue_id(entry.entry_id))

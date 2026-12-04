@@ -16,7 +16,6 @@ from homeassistant.config_entries import (
 from homeassistant.const import EntityCategory
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import section
-from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr, entity_registry as er, selector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.util.location import async_detect_location_info
@@ -31,18 +30,6 @@ from .api import (
 from .const import DOMAIN, NAME
 
 _LOGGER = logging.getLogger(__name__)
-
-
-async def validate_input(api: PowerCollectAPI, data: dict[str, Any]) -> dict[str, Any]:
-    """Validate the user input allows us to connect."""
-    try:
-        await api.get_client_id()
-    except PowerCollectAuthError as e:
-        raise InvalidAuth(e) from e
-    except PowerCollectConnError as e:
-        raise CannotConnect(e) from e
-
-    return {"title": f"{NAME}: {data['api_key']}"}
 
 
 class MeterListEntry:
@@ -92,12 +79,7 @@ class PowerCollectBaseFlow(ConfigEntryBaseFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Step 2 (Hub Menu): Dynamic visual choice loop."""
-        menu_options = []
-
-        if getattr(self, "is_options_flow", False):
-            menu_options.append("change_api_key")
-
-        menu_options.extend(["device_selection", "custom_meters_overview"])
+        menu_options = ["device_selection", "custom_meters_overview"]
 
         if self.observed_devices or self.manual_meters:
             menu_options.append("finish_flow")
@@ -741,54 +723,6 @@ class PowerCollectConfigFlow(PowerCollectBaseFlow, ConfigFlow, domain=DOMAIN):
             description_placeholders={"name": NAME},
         )
 
-    async def async_step_api_key(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        """Handle option to provide an existing API key directly."""
-        schema = vol.Schema({vol.Required("api_key"): selector.TextSelector()})
-        errors: dict[str, str] = {}
-
-        if user_input is not None:
-            api = PowerCollectAPI(
-                base_url=POWERCOLLECT_BASE_URL,
-                api_key=user_input["api_key"],
-                session=async_get_clientsession(self.hass),
-                client_id=None,
-            )
-
-            try:
-                await validate_input(api, user_input)
-            except PowerCollectError as e:
-                if isinstance(e, PowerCollectAuthError):
-                    errors["base"] = "invalid_auth"
-                elif isinstance(e, PowerCollectConnError):
-                    errors["base"] = "cannot_connect"
-                else:
-                    errors["base"] = "unknown_error"
-
-            if errors:
-                return self.async_show_form(
-                    step_id="api_key",
-                    data_schema=schema,
-                    errors=errors,
-                    description_placeholders={"name": NAME},
-                )
-
-            unique_id = api.client_id
-            await self.async_set_unique_id(unique_id)
-            self._abort_if_unique_id_configured()
-
-            self.api_key = user_input["api_key"]
-            self.client_id = api.client_id
-
-            return await self.async_step_main_menu()
-
-        return self.async_show_form(
-            step_id="api_key",
-            data_schema=schema,
-            description_placeholders={"name": NAME},
-        )
-
     async def async_step_household(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
@@ -1043,39 +977,6 @@ class PowerCollectOptionsFlow(PowerCollectBaseFlow, OptionsFlow):
         """Entry point for the options flow."""
         return await self.async_step_main_menu()
 
-    async def async_step_change_api_key(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        """Form to modify the API Key during the options flow."""
-        errors: dict[str, str] = {}
-
-        if user_input is not None:
-            api = PowerCollectAPI(
-                base_url=POWERCOLLECT_BASE_URL,
-                api_key=user_input["api_key"],
-                session=async_get_clientsession(self.hass),
-                client_id=None,
-            )
-            try:
-                await validate_input(api, user_input)
-                self.api_key = user_input["api_key"]
-                self.client_id = api.client_id
-                return await self.async_step_main_menu()
-            except PowerCollectError as e:
-                if isinstance(e, PowerCollectAuthError):
-                    errors["base"] = "invalid_auth"
-                elif isinstance(e, PowerCollectConnError):
-                    errors["base"] = "cannot_connect"
-                else:
-                    errors["base"] = "unknown_error"
-
-        schema = vol.Schema(
-            {vol.Required("api_key", default=self.api_key): selector.TextSelector()}
-        )
-        return self.async_show_form(
-            step_id="change_api_key", data_schema=schema, errors=errors
-        )
-
     async def async_step_finish_flow(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
@@ -1191,6 +1092,8 @@ class PowerCollectOptionsFlow(PowerCollectBaseFlow, OptionsFlow):
 
         # 4. SAVE & RELOAD
         saved_data = {
+            # Keeps what this flow does not edit, such as the orphaned meters.
+            **self.config_entry.data,
             "api_key": self.api_key,
             "clientId": self.client_id,
             "observed_devices": new_observed_devices,
@@ -1204,11 +1107,3 @@ class PowerCollectOptionsFlow(PowerCollectBaseFlow, OptionsFlow):
         await self.hass.config_entries.async_reload(self.config_entry.entry_id)
 
         return self.async_create_entry(title="", data={})
-
-
-class CannotConnect(HomeAssistantError):
-    """Error to indicate we cannot connect."""
-
-
-class InvalidAuth(HomeAssistantError):
-    """Error to indicate there is invalid auth."""

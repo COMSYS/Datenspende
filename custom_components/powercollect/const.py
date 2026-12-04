@@ -20,6 +20,12 @@ HEAD_RETRY_BACKOFF = timedelta(seconds=30)
 HEAD_BLOCK_TIMEOUT = timedelta(minutes=15)
 STORAGE_VERSION = 1
 
+# Number of consecutive rejections from the server that will trigger a UI warning.
+MAX_CONSECUTIVE_REJECTIONS = 3
+
+# Keys in the config entry data
+CONF_ORPHANED_METERS = "orphaned_meters"
+
 # Readings are submitted in batches rather than one request per reading. The interval is
 # drawn anew from this range before every flush, which spreads the submissions of all
 # installations out over time instead of aligning them on a shared tick.

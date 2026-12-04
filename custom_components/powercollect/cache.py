@@ -1,6 +1,7 @@
 """Persistent offline cache for PowerCollect data submissions."""
 
 import asyncio
+from collections.abc import Callable
 import logging
 from typing import Any, TypedDict
 
@@ -22,6 +23,7 @@ from .const import (
     HEAD_RETRY_BACKOFF,
     MAX_BATCH_READINGS,
     MAX_CACHED_READINGS,
+    MAX_CONSECUTIVE_REJECTIONS,
     STORAGE_VERSION,
 )
 
@@ -66,11 +68,21 @@ class SubmissionCache:
     """
 
     def __init__(
-        self, hass: HomeAssistant, entry_id: str, api: PowerCollectAPI
+        self,
+        hass: HomeAssistant,
+        entry_id: str,
+        api: PowerCollectAPI,
+        on_meter_unknown: Callable[[str], None],
+        on_auth_rejected: Callable[[], None],
     ) -> None:
-        """Initialize the cache for one config entry."""
+        """Initialize the cache for one config entry.
+        """
         self._hass = hass
         self._api = api
+        self._on_meter_unknown = on_meter_unknown
+        self._on_auth_rejected = on_auth_rejected
+        self._unknown_streaks: dict[str, int] = {}
+        self._auth_rejections = 0
         self._store: Store[CacheData] = Store(
             hass, STORAGE_VERSION, _storage_key(entry_id)
         )
@@ -109,6 +121,12 @@ class SubmissionCache:
             self._listeners.discard(listener)
 
         return _unsubscribe
+
+    async def async_save(self) -> None:
+        """Write the queue to disk now, so a reload does not lose recent readings."""
+        await self._store.async_save(
+            CacheData(pending=self._pending, donated=self._donated)
+        )
 
     @callback
     def async_add(
@@ -190,11 +208,18 @@ class SubmissionCache:
                     accepted = 0
                 except (PowerCollectConnError, PowerCollectAuthError) as err:
                     # Server unreachable or rejecting the client as a whole:
-                    # keep everything queued and retry on the next flush.
+                    # keep everything queued and retry on the next flush. A client
+                    # rejected too often is reported, and the user can remove it.
                     self._note_batch_failure(err, batch)
+                    if isinstance(err, PowerCollectAuthError):
+                        self._auth_rejections += 1
+                        if self._auth_rejections == MAX_CONSECUTIVE_REJECTIONS:
+                            self._on_auth_rejected()
                     break
                 else:
                     self._donated += accepted
+                    self._auth_rejections = 0
+                    self._note_unknown_meters(batch, unknown_meters)
 
                 # The queue moved, so the head is no longer considered blocked.
                 self._head_retries = 0
@@ -221,6 +246,20 @@ class SubmissionCache:
             if self._donated != donated_before:
                 for listener in list(self._listeners):
                     listener()
+
+    @callback
+    def _note_unknown_meters(
+        self, batch: list[dict[str, Any]], unknown_meters: list[str]
+    ) -> None:
+        """Count, per meter, the batches in a row that reported it as unknown."""
+        for meter_id in {reading["meter_id"] for reading in batch}:
+            if meter_id not in unknown_meters:
+                self._unknown_streaks.pop(meter_id, None)
+                continue
+            streak = self._unknown_streaks.get(meter_id, 0) + 1
+            self._unknown_streaks[meter_id] = streak
+            if streak >= MAX_CONSECUTIVE_REJECTIONS:
+                self._on_meter_unknown(meter_id)
 
     @callback
     def _note_batch_failure(self, err: Exception, batch: list[dict[str, Any]]) -> float:

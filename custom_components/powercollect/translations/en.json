@@ -21,13 +21,6 @@
             "username_too_short": "Username too short"
         },
         "step": {
-            "api_key": {
-                "data": {
-                    "api_key": "API key"
-                },
-                "description": "Enter your existing {name} API key.",
-                "title": "Provide API Key"
-            },
             "create_manual_meter": {
                 "data": {
                     "current_entity": "Current entity",
@@ -133,7 +126,6 @@
             "user": {
                 "description": "Choose how you want to set up {name}.",
                 "menu_options": {
-                    "api_key": "Use an existing API key",
                     "signin": "Sign in",
                     "signup": "Sign up"
                 },
@@ -146,6 +138,36 @@
             "donated_data_points": {
                 "name": "Donated data points"
             }
+        }
+    },
+    "issues": {
+        "rejected_client": {
+            "fix_flow": {
+                "abort": {
+                    "entry_not_found": "The integration was already removed."
+                },
+                "step": {
+                    "init": {
+                        "description": "The server no longer accepts {title}, so no data is donated. This happens when this installation, its household or your account was deleted on the website.\nSubmit to remove the integration.",
+                        "title": "{title} is no longer accepted by the server"
+                    }
+                }
+            },
+            "title": "{title} is no longer accepted by the server"
+        },
+        "unknown_meter": {
+            "fix_flow": {
+                "abort": {
+                    "meter_not_found": "The meter is no longer part of the integration."
+                },
+                "step": {
+                    "init": {
+                        "description": "The server no longer knows the meter {meter}, so its data is no longer donated. This happens when the meter was deleted on the website.\nSubmit to remove it from the integration.",
+                        "title": "Meter {meter} is unknown to the server"
+                    }
+                }
+            },
+            "title": "Meter {meter} is unknown to the server"
         }
     },
     "options": {
@@ -161,13 +183,6 @@
             "unknown": "Unexpected error"
         },
         "step": {
-            "change_api_key": {
-                "data": {
-                    "api_key": "API key"
-                },
-                "description": "Update the API key used to authenticate with the COMSYS Datenspende server.",
-                "title": "Change API key"
-            },
             "create_manual_meter": {
                 "data": {
                     "current_entity": "Assign current entity",
@@ -210,7 +225,6 @@
             "main_menu": {
                 "description": "Modify your COMSYS Datenspende integration setup.",
                 "menu_options": {
-                    "change_api_key": "Change API key",
                     "custom_meters_overview": "Manage custom meters",
                     "device_selection": "Manage physical devices",
                     "finish_flow": "Finish setup"
