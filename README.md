@@ -17,5 +17,15 @@ official image. The `custom_components` directory is mounted in the container.
 
 The web interface is at http://localhost:8123.
 
+To use a PowerCollect server other than the production server, set
+`POWERCOLLECT_BASE_URL` in a `.env` file next to `compose.yaml`, then run
+`docker compose up -d` to recreate the container:
+
+```sh
+POWERCOLLECT_BASE_URL=http://localhost:3000
+```
+
+The log shows a warning with the server URL when this override is active.
+
 The `demo` integration gives power sensors and energy sensors for tests. Put the
 configuration of your own devices in `config/packages/`.

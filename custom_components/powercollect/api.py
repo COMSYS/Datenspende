@@ -10,13 +10,20 @@ from functools import partial
 import gzip
 import json
 import logging
+import os
 from typing import Any, NoReturn
 
 import aiohttp
 
 _LOGGER = logging.getLogger(__name__)
 
-POWERCOLLECT_BASE_URL = "https://datenspende.comsys.rwth-aachen.de"
+DEFAULT_BASE_URL = "https://datenspende.comsys.rwth-aachen.de"
+
+# The development environment sets POWERCOLLECT_BASE_URL (see compose.yaml) to
+# use another server. Installed releases do not set it and use the default.
+POWERCOLLECT_BASE_URL = os.environ.get("POWERCOLLECT_BASE_URL") or DEFAULT_BASE_URL
+if POWERCOLLECT_BASE_URL != DEFAULT_BASE_URL:
+    _LOGGER.warning("Using PowerCollect server %s", POWERCOLLECT_BASE_URL)
 
 MEASUREMENT_FIELDS = ("power", "energy", "voltage", "current")
 

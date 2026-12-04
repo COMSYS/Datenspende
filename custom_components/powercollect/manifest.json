@@ -1,7 +1,7 @@
 {
   "domain": "powercollect",
   "name": "COMSYS Datenspende",
-  "codeowners": ["@edexius"],
+  "codeowners": ["@COMSYS"],
   "dependencies": [],
   "documentation": "https://datenspende.comsys.rwth-aachen.de",
   "integration_type": "hub",

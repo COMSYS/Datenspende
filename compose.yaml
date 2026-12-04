@@ -12,3 +12,5 @@ services:
       - ./custom_components:/config/custom_components:ro
     environment:
       - TZ=${TZ:-UTC}
+      # PowerCollect server for development; empty means the production server.
+      - POWERCOLLECT_BASE_URL=http://localhost:8080
