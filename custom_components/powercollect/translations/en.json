@@ -2,7 +2,10 @@
     "config": {
         "abort": {
             "already_configured": "Device is already configured",
-            "no_configured_items": "Setup cancelled: You must select at least one hardware device or create one custom meter to use this integration."
+            "cannot_connect": "Failed to connect",
+            "invalid_auth": "Invalid authentication",
+            "no_configured_items": "Setup cancelled: You must select at least one hardware device or create one custom meter to use this integration.",
+            "unknown": "Unexpected error"
         },
         "error": {
             "at_least_one_entity_required": "You must select at least one entity (power, energy, or voltage).",
@@ -69,6 +72,13 @@
                 },
                 "description": "Please provide the following information for your household.\n*If you do not want to share some of this information, you can leave it blank.*",
                 "title": "Create household"
+            },
+            "household_selection": {
+                "data": {
+                    "household": "Household"
+                },
+                "description": "Your {name} account already has households. Choose the household this Home Assistant instance belongs to, or create a new one.",
+                "title": "Choose household"
             },
             "main_menu": {
                 "description": "To get started, you need to configure what you want to monitor.\nYou can choose devices directly exposed by Home Assistant, or combine multiple entities into a custom meter.",
@@ -250,6 +260,13 @@
                 },
                 "description": "Select the custom meter you would like to edit.",
                 "title": "Edit custom meter"
+            }
+        }
+    },
+    "selector": {
+        "household": {
+            "options": {
+                "new_household": "Create a new household"
             }
         }
     }

@@ -31,6 +31,8 @@ from .const import DOMAIN, NAME
 
 _LOGGER = logging.getLogger(__name__)
 
+NEW_HOUSEHOLD = "new_household"
+
 
 class MeterListEntry:
     """Helper class to represent a meter entry in the config flow."""
@@ -549,6 +551,7 @@ class PowerCollectConfigFlow(PowerCollectBaseFlow, ConfigFlow, domain=DOMAIN):
         self._temp_secret: str | None = None
         self._temp_user_id: str | None = None
         self._temp_session_token: str | None = None
+        self._households: list[dict[str, Any]] | None = None
 
     @staticmethod
     @callback
@@ -601,7 +604,7 @@ class PowerCollectConfigFlow(PowerCollectBaseFlow, ConfigFlow, domain=DOMAIN):
                         consent=True,  # User explicitly agreed to consent in the form
                     )
                     self._temp_session_token = api.session_token
-                    return await self.async_step_household()
+                    return await self.async_step_household_selection()
             except PowerCollectAuthError as e:
                 _LOGGER.error("Auth error during sign up: %s", e)
                 err_msg = str(e)
@@ -693,7 +696,7 @@ class PowerCollectConfigFlow(PowerCollectBaseFlow, ConfigFlow, domain=DOMAIN):
                     password=self._temp_password,
                 )
                 self._temp_session_token = api.session_token
-                return await self.async_step_household()
+                return await self.async_step_household_selection()
             except PowerCollectAuthError as e:
                 _LOGGER.error("Auth error during sign in: %s", e)
                 errors["base"] = "invalid_auth"
@@ -723,6 +726,136 @@ class PowerCollectConfigFlow(PowerCollectBaseFlow, ConfigFlow, domain=DOMAIN):
             description_placeholders={"name": NAME},
         )
 
+    @callback
+    def async_remove(self) -> None:
+        """Sign out of the web API however the flow ends.
+
+        Home Assistant calls this when the flow finishes, aborts or is closed
+        by the user.
+        """
+        if self._temp_session_token is None:
+            return
+
+        api = self._web_api()
+        self._temp_session_token = None
+        self.hass.async_create_background_task(
+            self._async_sign_out(api), "powercollect_config_flow_sign_out"
+        )
+
+    @staticmethod
+    async def _async_sign_out(api: PowerCollectAPI) -> None:
+        """Sign out, logging instead of raising on failure."""
+        try:
+            await api.sign_out()
+        except PowerCollectError as e:
+            _LOGGER.warning("Failed to sign out of the web API: %s", e)
+
+    def _web_api(self) -> PowerCollectAPI:
+        """Return an API instance authenticated with the signed-in user's session."""
+        return PowerCollectAPI(
+            base_url=POWERCOLLECT_BASE_URL,
+            api_key=None,
+            client_id=None,
+            session=async_get_clientsession(self.hass),
+            session_token=self._temp_session_token,
+        )
+
+    async def _async_setup_client(
+        self, api: PowerCollectAPI, household_id: str
+    ) -> ConfigFlowResult:
+        """Create a client and an API key in the household."""
+        client_id = await api.create_client(
+            householdId=household_id,
+            name="Home Assistant",
+            type="home_assistant",
+        )
+        api.client_id = client_id
+
+        api_key = await api.create_api_key(name="Home Assistant API Key")
+
+        # The web session is closed in async_remove, when the flow ends.
+        await self.async_set_unique_id(client_id)
+        self._abort_if_unique_id_configured()
+
+        self.api_key = api_key
+        self.client_id = client_id
+
+        return await self.async_step_main_menu()
+
+    async def async_step_household_selection(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Step to choose an existing household or to create a new one."""
+        errors: dict[str, str] = {}
+
+        if self._households is None:
+            try:
+                self._households = await self._web_api().get_households()
+            except PowerCollectAuthError as e:
+                _LOGGER.error("Auth error while fetching households: %s", e)
+                return self.async_abort(reason="invalid_auth")
+            except PowerCollectConnError as e:
+                _LOGGER.error("Connection error while fetching households: %s", e)
+                return self.async_abort(reason="cannot_connect")
+            except PowerCollectError as e:
+                _LOGGER.error("PowerCollect error while fetching households: %s", e)
+                return self.async_abort(reason="unknown")
+
+        # Without existing households, there is nothing to choose from.
+        if not self._households:
+            return await self.async_step_household()
+
+        if user_input is not None:
+            household_id = user_input["household"]
+            if household_id == NEW_HOUSEHOLD:
+                return await self.async_step_household()
+
+            try:
+                return await self._async_setup_client(self._web_api(), household_id)
+            except PowerCollectAuthError as e:
+                _LOGGER.error("Auth error during client setup: %s", e)
+                errors["base"] = "invalid_auth"
+            except PowerCollectConnError as e:
+                _LOGGER.error("Connection error during client setup: %s", e)
+                errors["base"] = "cannot_connect"
+            except PowerCollectError as e:
+                _LOGGER.error("PowerCollect error during client setup: %s", e)
+                errors["base"] = "unknown"
+
+        options: list[selector.SelectOptionDict] = []
+        for household in self._households:
+            label = household.get("name") or household["id"][:8]
+            location = " ".join(
+                part
+                for part in (household.get("zip"), household.get("country"))
+                if part
+            )
+            if location:
+                label = f"{label} ({location})"
+            options.append({"value": household["id"], "label": label})
+        options.append({"value": NEW_HOUSEHOLD, "label": NEW_HOUSEHOLD})
+
+        schema = vol.Schema(
+            {
+                vol.Required(
+                    "household", default=self._households[0]["id"]
+                ): selector.SelectSelector(
+                    selector.SelectSelectorConfig(
+                        options=options,
+                        mode=selector.SelectSelectorMode.DROPDOWN,
+                        translation_key="household",
+                    )
+                ),
+            }
+        )
+
+        return self.async_show_form(
+            step_id="household_selection",
+            data_schema=schema,
+            errors=errors,
+            description_placeholders={"name": NAME},
+        )
+
     async def async_step_household(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
@@ -730,16 +863,9 @@ class PowerCollectConfigFlow(PowerCollectBaseFlow, ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
 
         if user_input is not None:
-            api = PowerCollectAPI(
-                base_url=POWERCOLLECT_BASE_URL,
-                api_key=None,
-                client_id=None,
-                session=async_get_clientsession(self.hass),
-                session_token=self._temp_session_token,
-            )
+            api = self._web_api()
 
             try:
-                # 1. Create a household
                 assert self._temp_user_id is not None
                 household_id = await api.create_household(
                     userId=self._temp_user_id,
@@ -748,30 +874,7 @@ class PowerCollectConfigFlow(PowerCollectBaseFlow, ConfigFlow, domain=DOMAIN):
                     zip=user_input["zip"],
                     country=user_input["country"],
                 )
-
-                # 2. Automatically create a client in this household
-                client_id = await api.create_client(
-                    householdId=household_id,
-                    name="Home Assistant",
-                    type="home_assistant",
-                )
-                api.client_id = client_id
-
-                # 3. Create an API key
-                api_key = await api.create_api_key(name="Home Assistant API Key")
-
-                # 4. Sign out
-                await api.sign_out()
-
-                # Save variables and verify unique ID
-                unique_id = client_id
-                await self.async_set_unique_id(unique_id)
-                self._abort_if_unique_id_configured()
-
-                self.api_key = api_key
-                self.client_id = client_id
-
-                return await self.async_step_main_menu()
+                return await self._async_setup_client(api, household_id)
 
             except PowerCollectAuthError as e:
                 _LOGGER.error("Auth error during household/client setup: %s", e)
