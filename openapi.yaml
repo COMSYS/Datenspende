@@ -1,0 +1,2322 @@
+openapi: 3.1.0
+
+info:
+    title: PowerCollect Server API
+    version: "1.0.0"
+    description: |
+        HTTP API for the PowerCollect server.
+
+        The API is split into two audiences:
+
+        * **Web API** (`/web/**`) — used by the web front-end. Authentication is
+          handled by [better-auth](https://better-auth.com) with username/password
+          sign-in. Once signed in, requests carry the session token as a
+          `Bearer` token in the `Authorization` header.
+        * **Clients API** (`/clients/**`) — used by participating smart-home systems
+          (e.g. Home Assistant, openHAB, Shelly). These requests authenticate with an
+          API key sent in the `x-api-key` header. Each API key is bound to exactly one
+          client and may only access that client's resources.
+
+        All routes are served under the `/api/v1` prefix (already included in the
+        `servers` base URLs below). Requests to a path outside `/api/v1` are rejected
+        with `400 bad_request`.
+
+        Requests to the Clients API may carry a gzip-compressed body: send
+        `Content-Encoding: gzip` and the server unpacks the body before reading it.
+        This is meant for the batch ingest route, where it saves the most. The Web API
+        does not unpack compressed bodies. A body that cannot be unpacked, or that
+        grows past 8 MiB while being unpacked, is rejected with `400 bad_request`.
+
+        Every error response shares the shape `{ "error": <code>, "message": <text> }`;
+        some errors add extra fields (see the `Error`, `MissingFieldsError` and
+        `UnexpectedResourceIdError` schemas).
+
+        **Not found vs. no access.** A household, client or meter that exists but belongs
+        to someone else gets the same `404 not_found` ("Resource not found") as one that
+        does not exist. This way the API cannot be used to test whether a foreign ID
+        exists. `401` is only returned when the caller is not authenticated at all (and in
+        the few places noted below).
+
+        **Deleting deactivates.** Deleting a user, household, client or meter does not
+        remove it from the database. It is marked as deactivated, and its power data is
+        kept. From then on it behaves as if it did not exist: it is left out of every list,
+        and any request that names it gets `404`. Deactivation goes down the tree: a
+        deactivated household also deactivates its clients and meters, and a deactivated
+        client also deactivates its meters. The API keys of every deactivated client are
+        deleted, so those clients can no longer authenticate.
+
+servers:
+    - url: http://localhost:8080/api/v1
+      description: Local development (HTTP, NODE_ENV=development)
+    - url: https://localhost:{port}/api/v1
+      description: Production (HTTPS, terminated by the server using cert.pem/key.pem)
+      variables:
+          port:
+              default: "8080"
+              description: Value of the PORT environment variable.
+
+tags:
+    - name: Auth
+      description: User authentication and API-key management (better-auth).
+    - name: Households
+      description: Households owned by the authenticated user.
+    - name: Web Clients
+      description: Client (smart-home integration) management from the web front-end.
+    - name: Web Meters
+      description: Meter management from the web front-end.
+    - name: Power Data
+      description: Power-data retrieval for the web front-end.
+    - name: Clients API
+      description: Endpoints consumed by smart-home clients, authenticated by API key.
+    - name: Meters
+      description: Meter registration and power-data ingestion.
+    - name: System
+      description: Operational endpoints that require no authentication.
+
+security: []
+
+paths:
+    # ---------------------------------------------------------------------------
+    # System  (/health)
+    # ---------------------------------------------------------------------------
+    /health:
+        get:
+            tags: [System]
+            summary: Readiness probe
+            description: |
+                Unauthenticated readiness probe used by the deployment pipeline. Reports
+                `ok` only when a trivial query against the database succeeds; a database
+                that cannot be reached yields `503 degraded` rather than an error body in
+                the usual `{ error, message }` shape.
+            security: []
+            responses:
+                "200":
+                    description: The server and its database are reachable.
+                    content:
+                        application/json:
+                            schema:
+                                type: object
+                                required: [status]
+                                properties:
+                                    status:
+                                        type: string
+                                        enum: [ok]
+                "503":
+                    description: The database query failed.
+                    content:
+                        application/json:
+                            schema:
+                                type: object
+                                required: [status]
+                                properties:
+                                    status:
+                                        type: string
+                                        enum: [degraded]
+
+    # ---------------------------------------------------------------------------
+    # Auth  (/web/auth/*)  — POST only
+    # ---------------------------------------------------------------------------
+    /web/auth/sign-up/username:
+        post:
+            tags: [Auth]
+            summary: Register a new user
+            description: |
+                Creates a user with a username and password. Consent for data donation is
+                mandatory: `consent` must be sent as `true` (the server records the time
+                consent was given). If registration is gated by a server secret
+                (`AUTH_SECRET`), the matching `secret` must be supplied. When no `email` is
+                provided a random internal one is generated.
+            security: []
+            requestBody:
+                required: true
+                content:
+                    application/json:
+                        schema:
+                            $ref: "#/components/schemas/SignUpRequest"
+            responses:
+                "201":
+                    description: User created; a session token is returned.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/SessionResponse"
+                "400":
+                    description: |
+                        Missing required fields (`missing_fields`), consent not granted
+                        (`consent_required`, returned when `consent` is `false`), invalid
+                        secret (`invalid_secret`), an invalid username (`invalid_username`,
+                        `username_too_short`, `username_too_long`), or a password that is too
+                        short or too long (`password_too_short`, `password_too_long`).
+                    content:
+                        application/json:
+                            schema:
+                                oneOf:
+                                    - $ref: "#/components/schemas/MissingFieldsError"
+                                    - $ref: "#/components/schemas/Error"
+                "409":
+                    description: |
+                        Username already in use (`taken_username`), email already in use
+                        (`taken_email`), or the email is not valid (`validation_email`).
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/Error"
+                "405":
+                    $ref: "#/components/responses/MethodNotAllowed"
+                "500":
+                    $ref: "#/components/responses/InternalServerError"
+
+    /web/auth/sign-in/username:
+        post:
+            tags: [Auth]
+            summary: Sign in with username and password
+            security: []
+            requestBody:
+                required: true
+                content:
+                    application/json:
+                        schema:
+                            $ref: "#/components/schemas/SignInRequest"
+            responses:
+                "200":
+                    description: Signed in; a session token is returned.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/SessionResponse"
+                "400":
+                    $ref: "#/components/responses/MissingFields"
+                "401":
+                    description: |
+                        Invalid username or password (`invalid_credentials`). A deactivated
+                        user cannot sign in either.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/Error"
+                "405":
+                    $ref: "#/components/responses/MethodNotAllowed"
+                "500":
+                    $ref: "#/components/responses/InternalServerError"
+
+    /web/auth/sign-out:
+        post:
+            tags: [Auth]
+            summary: Sign out the current session
+            security:
+                - bearerAuth: []
+            responses:
+                "200":
+                    description: Signed out successfully.
+                    content:
+                        application/json:
+                            schema:
+                                type: object
+                                properties:
+                                    message:
+                                        type: string
+                                        examples: [Signed out successfully]
+                "405":
+                    $ref: "#/components/responses/MethodNotAllowed"
+
+    /web/auth/delete-user:
+        post:
+            tags: [Auth]
+            summary: Deactivate the authenticated user
+            description: |
+                Deactivates the authenticated user's account. Requires the account password
+                for confirmation.
+
+                The user row is not removed. In one database transaction, the user is marked
+                as deactivated, all of the user's households, their clients and their meters
+                are deactivated, the API keys of those clients are deleted, and the user's
+                sessions and login are removed. Power data is kept. If any step fails,
+                nothing is changed. Afterwards the user can no longer sign in, and the
+                current session token stops working.
+
+                A session of a user who is already deactivated is rejected with `401`.
+
+                With `completeDeletion: true` the user also asks for complete deletion of
+                their data. The server records this on the user and sends a mail to the
+                admins (when a mail relay is configured). The actual deletion is then done
+                by an admin; this request does not delete any data itself.
+            security:
+                - bearerAuth: []
+            requestBody:
+                required: true
+                content:
+                    application/json:
+                        schema:
+                            $ref: "#/components/schemas/DeleteUserRequest"
+            responses:
+                "200":
+                    description: User deactivated.
+                    content:
+                        application/json:
+                            schema:
+                                type: object
+                                required: [success, message]
+                                properties:
+                                    success:
+                                        type: boolean
+                                        const: true
+                                    message:
+                                        type: string
+                                        examples: [User deactivated]
+                "400":
+                    description: |
+                        Missing `password` or `completeDeletion` (`missing_fields`),
+                        `completeDeletion` is not a boolean (`bad_request`), or the password
+                        is wrong (`invalid_password`). A wrong password changes nothing, and
+                        the session stays valid.
+                    content:
+                        application/json:
+                            schema:
+                                oneOf:
+                                    - $ref: "#/components/schemas/MissingFieldsError"
+                                    - $ref: "#/components/schemas/Error"
+                "401":
+                    $ref: "#/components/responses/Unauthorized"
+                "405":
+                    $ref: "#/components/responses/MethodNotAllowed"
+                "500":
+                    $ref: "#/components/responses/InternalServerError"
+
+    /web/auth/update-user:
+        post:
+            tags: [Auth]
+            summary: Update the authenticated user's username or email
+            description: |
+                Updates one or both user fields. At least one of `username` or `email` must
+                be supplied. When both are supplied, the response contains the individual
+                Better Auth results under `username` and `email`.
+            security:
+                - bearerAuth: []
+            requestBody:
+                required: true
+                content:
+                    application/json:
+                        schema:
+                            $ref: "#/components/schemas/UpdateUserRequest"
+            responses:
+                "200":
+                    description: Better Auth result for the requested update or updates.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/UserUpdateResponse"
+                "400":
+                    description: |
+                        No username or email was supplied, invalid JSON, or an invalid
+                        username (`invalid_username`, `username_too_short`,
+                        `username_too_long`).
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/Error"
+                "401":
+                    $ref: "#/components/responses/Unauthorized"
+                "405":
+                    $ref: "#/components/responses/MethodNotAllowed"
+                "409":
+                    description: |
+                        Username already in use (`taken_username`), or the email is not valid
+                        (`validation_email`).
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/Error"
+
+    /web/auth/update-password:
+        post:
+            tags: [Auth]
+            summary: Change the authenticated user's password
+            description: |
+                Changing the password revokes every session of the user, including the one
+                making the request, and issues a replacement. The new session token is
+                returned in `token`; the caller must store it in place of the old one or
+                the next request is rejected with 401.
+            security:
+                - bearerAuth: []
+            requestBody:
+                required: true
+                content:
+                    application/json:
+                        schema:
+                            $ref: "#/components/schemas/UpdatePasswordRequest"
+            responses:
+                "200":
+                    description: Password changed successfully.
+                    content:
+                        application/json:
+                            schema:
+                                type: object
+                                additionalProperties: true
+                                properties:
+                                    token:
+                                        type: string
+                                        description: |
+                                            Session token replacing the one that was revoked.
+                                        example: "yq2m0Wc0Xk1s9K3vJ8bNfR7tL5pH4dGa"
+                "400":
+                    description: |
+                        Missing fields (`missing_fields`), `currentPassword` is wrong
+                        (`invalid_password`), or `newPassword` is too short or too long
+                        (`password_too_short`, `password_too_long`). On a wrong password
+                        nothing changes, and the session stays valid.
+                    content:
+                        application/json:
+                            schema:
+                                oneOf:
+                                    - $ref: "#/components/schemas/MissingFieldsError"
+                                    - $ref: "#/components/schemas/Error"
+                "401":
+                    $ref: "#/components/responses/Unauthorized"
+                "405":
+                    $ref: "#/components/responses/MethodNotAllowed"
+
+    /web/auth/get-user:
+        post:
+            tags: [Auth]
+            summary: Get the authenticated user's profile
+            description: Returns the user associated with the current Bearer session token.
+            security:
+                - bearerAuth: []
+            responses:
+                "200":
+                    description: The authenticated user's profile.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/UserResponse"
+                "401":
+                    $ref: "#/components/responses/Unauthorized"
+                "405":
+                    $ref: "#/components/responses/MethodNotAllowed"
+
+    /web/auth/api-key/create:
+        post:
+            tags: [Auth]
+            summary: Create an API key for a client
+            description: |
+                Creates a non-expiring API key bound to the given `clientId` (stored in the
+                key metadata). The plaintext key is returned in the `key` field and is only
+                available in this response.
+
+                The client must belong to a household owned by the authenticated user; a key
+                cannot be minted for someone else's client.
+            security:
+                - bearerAuth: []
+            requestBody:
+                required: true
+                content:
+                    application/json:
+                        schema:
+                            type: object
+                            required: [clientId]
+                            properties:
+                                clientId:
+                                    type: string
+                                    format: uuid
+                                    description: The client this key grants access to.
+                                name:
+                                    type: string
+                                    description: Optional human-readable label for the key.
+            responses:
+                "201":
+                    description: API key created.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/ApiKey"
+                "400":
+                    description: Missing fields or invalid client ID format.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/Error"
+                "401":
+                    $ref: "#/components/responses/Unauthorized"
+                "404":
+                    description: |
+                        Client not found, deactivated, or not owned by the authenticated user.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/Error"
+                "405":
+                    $ref: "#/components/responses/MethodNotAllowed"
+
+    /web/auth/api-key/list:
+        post:
+            tags: [Auth]
+            summary: List the authenticated user's API keys
+            security:
+                - bearerAuth: []
+            responses:
+                "200":
+                    description: The user's API keys (without plaintext key values).
+                    content:
+                        application/json:
+                            schema:
+                                type: object
+                                properties:
+                                    apiKeys:
+                                        type: array
+                                        items:
+                                            $ref: "#/components/schemas/ApiKey"
+                "401":
+                    $ref: "#/components/responses/Unauthorized"
+                "405":
+                    $ref: "#/components/responses/MethodNotAllowed"
+
+    /web/auth/api-key/get:
+        post:
+            tags: [Auth]
+            summary: Get a single API key by id
+            security:
+                - bearerAuth: []
+            requestBody:
+                required: true
+                content:
+                    application/json:
+                        schema:
+                            type: object
+                            required: [apiKeyId]
+                            properties:
+                                apiKeyId:
+                                    type: string
+                                    format: uuid
+            responses:
+                "200":
+                    description: The requested API key.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/ApiKey"
+                "400":
+                    description: Missing fields or invalid API key ID format.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/Error"
+                "401":
+                    $ref: "#/components/responses/Unauthorized"
+                "405":
+                    $ref: "#/components/responses/MethodNotAllowed"
+
+    /web/auth/api-key/delete:
+        post:
+            tags: [Auth]
+            summary: Delete an API key by id
+            security:
+                - bearerAuth: []
+            requestBody:
+                required: true
+                content:
+                    application/json:
+                        schema:
+                            type: object
+                            required: [apiKeyId]
+                            properties:
+                                apiKeyId:
+                                    type: string
+                                    format: uuid
+            responses:
+                "200":
+                    description: API key deleted.
+                    content:
+                        application/json:
+                            schema:
+                                type: object
+                                properties:
+                                    message:
+                                        type: string
+                                        examples: [API key deleted successfully]
+                "400":
+                    description: Missing fields or invalid API key ID format.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/Error"
+                "401":
+                    $ref: "#/components/responses/Unauthorized"
+                "405":
+                    $ref: "#/components/responses/MethodNotAllowed"
+
+    # ---------------------------------------------------------------------------
+    # Households  (/web/households)
+    # ---------------------------------------------------------------------------
+    /web/households:
+        get:
+            tags: [Households]
+            summary: List the authenticated user's households
+            security:
+                - bearerAuth: []
+            responses:
+                "200":
+                    description: Array of households owned by the user.
+                    content:
+                        application/json:
+                            schema:
+                                type: array
+                                items:
+                                    $ref: "#/components/schemas/Household"
+                "401":
+                    $ref: "#/components/responses/Unauthorized"
+        post:
+            tags: [Households]
+            summary: Create a household
+            description: The `userId` must match the authenticated user.
+            security:
+                - bearerAuth: []
+            requestBody:
+                required: true
+                content:
+                    application/json:
+                        schema:
+                            $ref: "#/components/schemas/HouseholdCreateRequest"
+            responses:
+                "201":
+                    description: Household created.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/IdResponse"
+                "400":
+                    description: Missing fields or invalid user ID format.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/Error"
+                "401":
+                    description: Not authenticated, or not authorized to create for this user.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/Error"
+                "404":
+                    description: |
+                        The user was deactivated while the request was running. No household
+                        is created.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/Error"
+                "405":
+                    $ref: "#/components/responses/MethodNotAllowed"
+
+    /web/households/{householdId}:
+        parameters:
+            - $ref: "#/components/parameters/HouseholdId"
+        get:
+            tags: [Households]
+            summary: Get a household by id
+            description: The household must be owned by the authenticated user.
+            security:
+                - bearerAuth: []
+            responses:
+                "200":
+                    description: A single-element array containing the household.
+                    content:
+                        application/json:
+                            schema:
+                                type: array
+                                items:
+                                    $ref: "#/components/schemas/Household"
+                "400":
+                    description: Invalid household ID format.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/Error"
+                "401":
+                    $ref: "#/components/responses/Unauthorized"
+                "404":
+                    $ref: "#/components/responses/NotFound"
+                "405":
+                    $ref: "#/components/responses/MethodNotAllowed"
+        patch:
+            tags: [Households]
+            summary: Update a household
+            description: |
+                Updates the household's `name`, `numberInhabitants`, `zip` and/or `country`.
+                At least one updatable field must be supplied. The household must be owned
+                by the authenticated user.
+            security:
+                - bearerAuth: []
+            requestBody:
+                required: true
+                content:
+                    application/json:
+                        schema:
+                            $ref: "#/components/schemas/HouseholdUpdateRequest"
+            responses:
+                "200":
+                    description: Household updated.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/IdResponse"
+                "400":
+                    description: |
+                        Invalid household ID format, invalid JSON, a field with a value of the
+                        wrong type, or no updatable field supplied.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/Error"
+                "401":
+                    $ref: "#/components/responses/Unauthorized"
+                "404":
+                    $ref: "#/components/responses/NotFound"
+                "405":
+                    $ref: "#/components/responses/MethodNotAllowed"
+        delete:
+            tags: [Households]
+            summary: Deactivate a household
+            description: |
+                Deactivates the household. The household must be owned by the authenticated
+                user.
+
+                In one database transaction, the household, all of its clients and all of
+                its meters are deactivated, and the API keys of its clients are deleted.
+                Power data is kept. If any step fails, nothing is changed. Afterwards the
+                household and everything below it answer with `404`.
+            security:
+                - bearerAuth: []
+            responses:
+                "200":
+                    description: Household deactivated.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/IdResponse"
+                "400":
+                    description: Invalid household ID format.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/Error"
+                "401":
+                    $ref: "#/components/responses/Unauthorized"
+                "404":
+                    $ref: "#/components/responses/NotFound"
+                "405":
+                    $ref: "#/components/responses/MethodNotAllowed"
+                "500":
+                    $ref: "#/components/responses/InternalServerError"
+
+    # ---------------------------------------------------------------------------
+    # Web clients  (/web/clients)
+    # ---------------------------------------------------------------------------
+    /web/clients:
+        post:
+            tags: [Web Clients]
+            summary: Create a client
+            description: |
+                Registers a new smart-home client under a household owned by the
+                authenticated user.
+            security:
+                - bearerAuth: []
+            requestBody:
+                required: true
+                content:
+                    application/json:
+                        schema:
+                            $ref: "#/components/schemas/ClientCreateRequest"
+            responses:
+                "201":
+                    description: Client created.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/IdResponse"
+                "400":
+                    description: |
+                        Missing fields (`missing_fields`), invalid household ID format, or a
+                        `type` that is not a valid client type.
+                    content:
+                        application/json:
+                            schema:
+                                oneOf:
+                                    - $ref: "#/components/schemas/MissingFieldsError"
+                                    - $ref: "#/components/schemas/Error"
+                "401":
+                    $ref: "#/components/responses/Unauthorized"
+                "404":
+                    description: |
+                        Household not found, deactivated, or not owned by the authenticated
+                        user.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/Error"
+                "405":
+                    $ref: "#/components/responses/MethodNotAllowed"
+
+    /web/clients/{clientId}:
+        parameters:
+            - $ref: "#/components/parameters/WebClientId"
+        get:
+            tags: [Web Clients]
+            summary: Get a client by id
+            description: The client's owning household must belong to the authenticated user.
+            security:
+                - bearerAuth: []
+            responses:
+                "200":
+                    description: A single-element array containing the client.
+                    content:
+                        application/json:
+                            schema:
+                                type: array
+                                items:
+                                    $ref: "#/components/schemas/Client"
+                "400":
+                    description: Invalid client ID format.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/Error"
+                "401":
+                    $ref: "#/components/responses/Unauthorized"
+                "404":
+                    $ref: "#/components/responses/NotFound"
+        patch:
+            tags: [Web Clients]
+            summary: Update a client
+            description: |
+                Updates the client's `name` and/or `type`. At least one updatable field
+                must be supplied. The client's owning household must belong to the
+                authenticated user.
+            security:
+                - bearerAuth: []
+            requestBody:
+                required: true
+                content:
+                    application/json:
+                        schema:
+                            $ref: "#/components/schemas/ClientUpdateRequest"
+            responses:
+                "200":
+                    description: Client updated.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/IdResponse"
+                "400":
+                    description: |
+                        Invalid client ID format, invalid JSON, a `type` that is not a valid
+                        client type, or no updatable field supplied.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/Error"
+                "401":
+                    $ref: "#/components/responses/Unauthorized"
+                "404":
+                    $ref: "#/components/responses/NotFound"
+                "405":
+                    $ref: "#/components/responses/MethodNotAllowed"
+        delete:
+            tags: [Web Clients]
+            summary: Deactivate a client
+            description: |
+                Deactivates the client. The client's owning household must belong to the
+                authenticated user.
+
+                In one database transaction, the client and all of its meters are
+                deactivated, and the client's API keys are deleted, so the client can no
+                longer authenticate. Power data is kept. If any step fails, nothing is
+                changed. Afterwards the client and its meters answer with `404`.
+            security:
+                - bearerAuth: []
+            responses:
+                "200":
+                    description: Client deactivated.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/IdResponse"
+                "400":
+                    description: Invalid client ID format.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/Error"
+                "401":
+                    $ref: "#/components/responses/Unauthorized"
+                "404":
+                    $ref: "#/components/responses/NotFound"
+                "405":
+                    $ref: "#/components/responses/MethodNotAllowed"
+                "500":
+                    $ref: "#/components/responses/InternalServerError"
+
+    # ---------------------------------------------------------------------------
+    # Web meters  (/web/meters)
+    # ---------------------------------------------------------------------------
+    /web/meters:
+        get:
+            tags: [Web Meters]
+            summary: List meters for a household
+            description: |
+                Returns the meters registered under the household identified by the required
+                `householdId` query parameter. The household must be owned by the
+                authenticated user.
+            security:
+                - bearerAuth: []
+            parameters:
+                - name: householdId
+                  in: query
+                  required: true
+                  description: |
+                      UUID of the household whose meters to list. Must be owned by the
+                      authenticated user.
+                  schema:
+                      type: string
+                      format: uuid
+            responses:
+                "200":
+                    description: Array of meters for the household.
+                    content:
+                        application/json:
+                            schema:
+                                type: array
+                                items:
+                                    $ref: "#/components/schemas/Meter"
+                "400":
+                    description: |
+                        Missing `householdId` query parameter (`missing_fields`) or invalid
+                        household ID format.
+                    content:
+                        application/json:
+                            schema:
+                                oneOf:
+                                    - $ref: "#/components/schemas/MissingFieldsError"
+                                    - $ref: "#/components/schemas/Error"
+                "401":
+                    $ref: "#/components/responses/Unauthorized"
+                "404":
+                    $ref: "#/components/responses/NotFound"
+                "405":
+                    $ref: "#/components/responses/MethodNotAllowed"
+
+    /web/meters/{meterId}:
+        parameters:
+            - $ref: "#/components/parameters/MeterId"
+        get:
+            tags: [Web Meters]
+            summary: Get a meter by id
+            description: The meter's owning household must belong to the authenticated user.
+            security:
+                - bearerAuth: []
+            responses:
+                "200":
+                    description: A single-element array containing the meter.
+                    content:
+                        application/json:
+                            schema:
+                                type: array
+                                items:
+                                    $ref: "#/components/schemas/Meter"
+                "400":
+                    description: Invalid meter ID format.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/Error"
+                "401":
+                    $ref: "#/components/responses/Unauthorized"
+                "404":
+                    $ref: "#/components/responses/NotFound"
+                "405":
+                    $ref: "#/components/responses/MethodNotAllowed"
+        patch:
+            tags: [Web Meters]
+            summary: Update a meter
+            description: |
+                Updates the meter's `applianceType`, `applianceTypeCustom` and/or `name`.
+                At least one updatable field must be supplied. The meter's owning
+                household must belong to the authenticated user.
+
+                Sending `name` starts a background task that guesses an appliance type from
+                the new name and stores it in `applianceTypeSuggested`, replacing any
+                earlier suggestion. The response does not wait for it, and the guess never
+                changes `applianceType`.
+            security:
+                - bearerAuth: []
+            requestBody:
+                required: true
+                content:
+                    application/json:
+                        schema:
+                            $ref: "#/components/schemas/WebMeterUpdateRequest"
+            responses:
+                "200":
+                    description: Meter updated; the meter's ID is returned.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/IdResponse"
+                "400":
+                    description: |
+                        Invalid meter ID format, invalid JSON, invalid `applianceType` value,
+                        or no updatable field supplied.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/Error"
+                "401":
+                    $ref: "#/components/responses/Unauthorized"
+                "404":
+                    $ref: "#/components/responses/NotFound"
+                "405":
+                    $ref: "#/components/responses/MethodNotAllowed"
+        delete:
+            tags: [Web Meters]
+            summary: Deactivate a meter
+            description: |
+                Deactivates a meter. The meter's owning household must belong to the
+                authenticated user. Its power data is kept. Afterwards the meter answers
+                with `404`, is left out of meter lists, and new readings for it are
+                rejected.
+            security:
+                - bearerAuth: []
+            responses:
+                "200":
+                    description: Meter deactivated.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/IdResponse"
+                "400":
+                    description: Invalid meter ID format.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/Error"
+                "401":
+                    $ref: "#/components/responses/Unauthorized"
+                "404":
+                    $ref: "#/components/responses/NotFound"
+                "405":
+                    $ref: "#/components/responses/MethodNotAllowed"
+
+    # ---------------------------------------------------------------------------
+    # Power data  (/web/data)
+    # ---------------------------------------------------------------------------
+    /web/data/meter/{meterId}/{action}:
+        parameters:
+            - $ref: "#/components/parameters/MeterId"
+            - $ref: "#/components/parameters/PowerDataAction"
+        get:
+            tags: [Power Data]
+            summary: Retrieve power data for a meter
+            description: |
+                Returns power data for the meter over the requested time range. The meter's
+                owning household must belong to the authenticated user.
+
+                - `live` — the meter's single latest reading (`energy` is the raw
+                  cumulative counter).
+                - `today` — hourly buckets since midnight.
+                - `yesterday` — hourly buckets covering all of yesterday.
+                - `week` — daily buckets for the last 7 days (including today).
+
+                In the bucketed ranges, `power`, `voltage` and `current` are averaged per
+                bucket, and `energy` is the net change of the cumulative counter within
+                the bucket (it may be negative, e.g. when power is fed into the grid).
+            security:
+                - bearerAuth: []
+            responses:
+                "200":
+                    description: Power data points, ordered by timestamp ascending.
+                    content:
+                        application/json:
+                            schema:
+                                type: array
+                                items:
+                                    $ref: "#/components/schemas/PowerDataPoint"
+                "400":
+                    description: Missing or invalid meter ID, or missing or invalid `action`.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/Error"
+                "401":
+                    $ref: "#/components/responses/Unauthorized"
+                "404":
+                    $ref: "#/components/responses/NotFound"
+                "405":
+                    $ref: "#/components/responses/MethodNotAllowed"
+
+    /web/data/client/{clientId}/{action}:
+        parameters:
+            - $ref: "#/components/parameters/WebClientId"
+            - $ref: "#/components/parameters/PowerDataAction"
+        get:
+            tags: [Power Data]
+            summary: Retrieve power data for a client
+            description: |
+                Returns power data covering all meters assigned to the client. The client's
+                owning household must belong to the authenticated user.
+
+                - `live` — the latest reading of each of the client's meters (one point
+                  per meter, `energy` is the raw cumulative counter).
+                - `today` — hourly buckets since midnight.
+                - `yesterday` — hourly buckets covering all of yesterday.
+                - `week` — daily buckets for the last 7 days (including today).
+
+                The bucketed ranges merge all of the client's meters into a single
+                combined series: `meterId` is `null`, `power`, `energy` and `current` are
+                summed across meters, `voltage` is averaged. As in the meter-scoped
+                endpoint, `energy` is the net change of the cumulative counter within the
+                bucket (it may be negative, e.g. when power is fed into the grid).
+            security:
+                - bearerAuth: []
+            responses:
+                "200":
+                    description: Power data points, ordered by timestamp ascending.
+                    content:
+                        application/json:
+                            schema:
+                                type: array
+                                items:
+                                    $ref: "#/components/schemas/PowerDataPoint"
+                "400":
+                    description: Missing or invalid client ID, or missing or invalid `action`.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/Error"
+                "401":
+                    $ref: "#/components/responses/Unauthorized"
+                "404":
+                    $ref: "#/components/responses/NotFound"
+                "405":
+                    $ref: "#/components/responses/MethodNotAllowed"
+
+    # ---------------------------------------------------------------------------
+    # Clients API  (/clients)  — authenticated by x-api-key
+    # ---------------------------------------------------------------------------
+    /clients:
+        get:
+            tags: [Clients API]
+            summary: Resolve the client associated with the API key
+            description: |
+                Returns the `clientId` bound to the presented API key. No client ID may be
+                supplied in the path.
+
+                > Note: on success this endpoint responds with HTTP **201**, not 200.
+            security:
+                - apiKeyAuth: []
+            responses:
+                "201":
+                    description: The client id bound to the API key.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/ClientIdResponse"
+                "401":
+                    $ref: "#/components/responses/ApiKeyUnauthorized"
+                "405":
+                    $ref: "#/components/responses/MethodNotAllowed"
+
+    /clients/{clientId}/meters:
+        parameters:
+            - $ref: "#/components/parameters/ClientId"
+        get:
+            tags: [Meters]
+            summary: List meters for a client
+            security:
+                - apiKeyAuth: []
+            responses:
+                "200":
+                    description: Array of meters registered for the client.
+                    content:
+                        application/json:
+                            schema:
+                                type: array
+                                items:
+                                    $ref: "#/components/schemas/Meter"
+                "401":
+                    $ref: "#/components/responses/ApiKeyUnauthorized"
+                "404":
+                    description: No meters found for this client.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/Error"
+        post:
+            tags: [Meters]
+            summary: Register a new meter
+            description: |
+                Registers a meter for the client under the client's household. If
+                `applianceType` is omitted or `null` it defaults to `unknown`, unless
+                `applianceTypeCustom` is supplied, which sets it to `custom`.
+
+                After the response is sent, a background task guesses an appliance type
+                from `name` and stores it in the meter's `applianceTypeSuggested`. The
+                response does not wait for it, so a meter read back right away may still
+                have `applianceTypeSuggested: null`. The guess never changes
+                `applianceType`, and a failing guess does not fail the request.
+            security:
+                - apiKeyAuth: []
+            parameters:
+                - $ref: "#/components/parameters/ContentEncodingGzip"
+            requestBody:
+                required: true
+                content:
+                    application/json:
+                        schema:
+                            $ref: "#/components/schemas/MeterCreateRequest"
+            responses:
+                "201":
+                    description: Meter created.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/MeterIdResponse"
+                "400":
+                    description: |
+                        Missing fields (`missing_fields`), invalid JSON, an `applianceType` that
+                        is not a valid value, `applianceTypeCustom` sent with an appliance type
+                        other than `custom`, `applianceType: custom` without
+                        `applianceTypeCustom`, or an empty `applianceTypeCustom`.
+                    content:
+                        application/json:
+                            schema:
+                                oneOf:
+                                    - $ref: "#/components/schemas/MissingFieldsError"
+                                    - $ref: "#/components/schemas/Error"
+                "401":
+                    $ref: "#/components/responses/ApiKeyUnauthorized"
+                "404":
+                    description: |
+                        The client was deactivated while the request was running. No meter is
+                        created.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/Error"
+                "405":
+                    $ref: "#/components/responses/MethodNotAllowed"
+                "500":
+                    $ref: "#/components/responses/InternalServerError"
+
+    /clients/{clientId}/meters/batch:
+        parameters:
+            - $ref: "#/components/parameters/ClientId"
+        post:
+            tags: [Meters]
+            summary: Ingest power data for all of a client's meters
+            description: |
+                Batch counterpart of `/clients/{clientId}/meters/{meterId}/data`, for senders
+                that sample more often than they want to send requests. One request carries the
+                readings of every meter the client owns, which keeps the request rate
+                independent of the sampling rate.
+
+                Readings are sent per meter as parallel arrays: `dt` holds whole second offsets
+                from `t0`, and every channel array that is present must have the same length as
+                `dt`, with `null` where a reading has no value for that channel. A reading whose
+                channels are all absent or `null` is dropped, as it carries no measurement.
+
+                Insertion is idempotent. Points already stored are skipped and points repeated
+                within the same batch are collapsed, so a retried batch cannot create
+                duplicates. `accepted` counts only the points newly written.
+
+                Readings for meters the client does not own, or for meters that were
+                deactivated, are skipped instead of failing the whole batch, and their meter
+                IDs are returned in `unknownMeters` so the sender can drop them rather than
+                retry them.
+
+                At most 10000 readings may be sent in one request.
+
+                The body compresses well, since it is mostly repeated numbers. Sending it
+                with `Content-Encoding: gzip` is what keeps a large batch small on the
+                wire; the unpacked body may not exceed 8 MiB.
+            security:
+                - apiKeyAuth: []
+            parameters:
+                - $ref: "#/components/parameters/ContentEncodingGzip"
+            requestBody:
+                required: true
+                content:
+                    application/json:
+                        schema:
+                            $ref: "#/components/schemas/PowerDataBatchRequest"
+            responses:
+                "201":
+                    description: |
+                        Batch processed. Also returned when nothing was written, for example
+                        when every point was already stored or every meter was unknown.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/PowerDataBatchResponse"
+                "400":
+                    description: |
+                        Invalid JSON, a body that could not be unpacked (see
+                        `Content-Encoding`), missing `t0` or `meters`, unparsable `t0`, `meters`
+                        not an array, a meter ID that is not a UUID, a missing or non-numeric
+                        `dt`, a channel array whose length differs from `dt`, or more than 10000
+                        readings in one request.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/Error"
+                "401":
+                    $ref: "#/components/responses/ApiKeyUnauthorized"
+                "405":
+                    $ref: "#/components/responses/MethodNotAllowed"
+                "500":
+                    description: Unexpected database error.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/Error"
+
+    /clients/{clientId}/meters/{meterId}:
+        parameters:
+            - $ref: "#/components/parameters/ClientId"
+            - $ref: "#/components/parameters/MeterId"
+        patch:
+            tags: [Meters]
+            summary: Update a meter
+            description: |
+                At least one of `name`, `vendor`, `model`, `applianceType` or
+                `applianceTypeCustom` must be
+                provided. The meter must belong to the client the API key authenticates as;
+                a meter owned by another client is reported as `404`, indistinguishable from
+                one that does not exist.
+
+                Sending `name` starts a background task that guesses an appliance type from
+                the new name and stores it in `applianceTypeSuggested`, replacing any
+                earlier suggestion. The response does not wait for it, and the guess never
+                changes `applianceType`.
+            security:
+                - apiKeyAuth: []
+            parameters:
+                - $ref: "#/components/parameters/ContentEncodingGzip"
+            requestBody:
+                required: true
+                content:
+                    application/json:
+                        schema:
+                            $ref: "#/components/schemas/MeterUpdateRequest"
+            responses:
+                "200":
+                    description: Meter updated.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/MeterIdResponse"
+                "400":
+                    description: |
+                        Invalid meter ID format, invalid JSON, no updatable field supplied, an
+                        `applianceType` that is not a valid value, or an invalid
+                        `applianceType`/`applianceTypeCustom` pair (see
+                        `MeterUpdateRequest.applianceTypeCustom`).
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/Error"
+                "401":
+                    $ref: "#/components/responses/ApiKeyUnauthorized"
+                "404":
+                    description: |
+                        No meter with this ID belongs to the authenticated client (either it
+                        does not exist or it belongs to another client).
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/Error"
+                "405":
+                    description: |
+                        HTTP method not allowed. This includes `DELETE`: clients cannot remove
+                        meters. A meter is deactivated from the web front-end instead
+                        (`DELETE /web/meters/{meterId}`).
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/Error"
+                "500":
+                    description: Unexpected database error.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/Error"
+
+    /clients/{clientId}/meters/{meterId}/data:
+        parameters:
+            - $ref: "#/components/parameters/ClientId"
+            - $ref: "#/components/parameters/MeterId"
+        post:
+            tags: [Meters]
+            summary: Ingest a power-data point
+            description: |
+                Submits a single time-series measurement for the meter. Only `timestamp` is
+                required; any subset of `power`, `energy`, `voltage`, `current` may be sent.
+                Points are keyed by (`timestamp`, meter); a duplicate point is not inserted
+                and currently surfaces as a `500` error.
+
+                The meter must belong to the client the API key authenticates as. Writing to
+                another client's meter is rejected with `404`, the same response as a meter
+                that does not exist, so the endpoint cannot be used to probe for foreign
+                meter IDs. A deactivated meter is also rejected with `404`.
+            security:
+                - apiKeyAuth: []
+            parameters:
+                - $ref: "#/components/parameters/ContentEncodingGzip"
+            requestBody:
+                required: true
+                content:
+                    application/json:
+                        schema:
+                            $ref: "#/components/schemas/PowerDataRequest"
+            responses:
+                "201":
+                    description: Data point accepted (empty body).
+                "400":
+                    description: |
+                        Missing timestamp, invalid JSON, a body that could not be unpacked (see
+                        `Content-Encoding`), or invalid meter ID format.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/Error"
+                "401":
+                    $ref: "#/components/responses/ApiKeyUnauthorized"
+                "404":
+                    description: |
+                        No meter with this ID belongs to the authenticated client (either it
+                        does not exist or it belongs to another client).
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/Error"
+                "405":
+                    $ref: "#/components/responses/MethodNotAllowed"
+                "500":
+                    description: |
+                        Unexpected database error, or a duplicate point (same `timestamp` and
+                        meter) that was skipped by the database.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: "#/components/schemas/Error"
+
+components:
+    securitySchemes:
+        bearerAuth:
+            type: http
+            scheme: bearer
+            description: |
+                better-auth session token, sent as `Authorization: Bearer <token>`.
+                Valid for three days from sign-in; using it does not extend that, so
+                clients must handle a 401 by signing in again.
+        apiKeyAuth:
+            type: apiKey
+            in: header
+            name: x-api-key
+            description: Client API key, bound to a single client.
+
+    parameters:
+        HouseholdId:
+            name: householdId
+            in: path
+            required: true
+            description: UUID of the household.
+            schema:
+                type: string
+                format: uuid
+        WebClientId:
+            name: clientId
+            in: path
+            required: true
+            description: UUID of the client.
+            schema:
+                type: string
+                format: uuid
+        ClientId:
+            name: clientId
+            in: path
+            required: true
+            description: |
+                UUID of the client. Must match the client the presented API key is bound to.
+            schema:
+                type: string
+                format: uuid
+        MeterId:
+            name: meterId
+            in: path
+            required: true
+            description: UUID of the meter.
+            schema:
+                type: string
+                format: uuid
+        PowerDataAction:
+            name: action
+            in: path
+            required: true
+            description: Time range of the power data to retrieve.
+            schema:
+                type: string
+                enum: [live, today, yesterday, week]
+        ContentEncodingGzip:
+            name: Content-Encoding
+            in: header
+            required: false
+            description: |
+                Send `gzip` to compress the request body; the server unpacks it before
+                reading it. Any other value, or an absent header, means the body is read
+                as it arrives. Only the Clients API unpacks compressed bodies.
+
+                The unpacked body may not exceed 8 MiB. A body that is not valid gzip, or
+                that grows past that limit, is rejected with `400 bad_request`.
+            schema:
+                type: string
+                enum: [gzip]
+
+    responses:
+        Unauthorized:
+            description: |
+                Missing or invalid session token, or the session belongs to a deactivated
+                user.
+            content:
+                application/json:
+                    schema:
+                        $ref: "#/components/schemas/Error"
+        ApiKeyUnauthorized:
+            description: |
+                API key missing, invalid, expired, or not authorized for the requested client.
+            content:
+                application/json:
+                    schema:
+                        $ref: "#/components/schemas/Error"
+        NotFound:
+            description: |
+                The resource does not exist, was deactivated, or is not owned by the
+                authenticated user. These cases are not told apart.
+            content:
+                application/json:
+                    schema:
+                        $ref: "#/components/schemas/Error"
+                    example:
+                        error: not_found
+                        message: Resource not found
+        MissingFields:
+            description: Required fields are missing from the request body.
+            content:
+                application/json:
+                    schema:
+                        $ref: "#/components/schemas/MissingFieldsError"
+        MethodNotAllowed:
+            description: HTTP method not allowed for this endpoint.
+            content:
+                application/json:
+                    schema:
+                        $ref: "#/components/schemas/Error"
+        InternalServerError:
+            description: Unexpected server or database error.
+            content:
+                application/json:
+                    schema:
+                        $ref: "#/components/schemas/Error"
+
+    schemas:
+        Error:
+            type: object
+            required: [error, message]
+            properties:
+                error:
+                    type: string
+                    description: Machine-readable error code.
+                    examples: [not_found]
+                message:
+                    type: string
+                    description: Human-readable error message.
+                    examples: [Endpoint not found]
+
+        MissingFieldsError:
+            allOf:
+                - $ref: "#/components/schemas/Error"
+                - type: object
+                  properties:
+                      fields:
+                          type: array
+                          description: Names of the missing required fields.
+                          items:
+                              type: string
+                  examples:
+                      - error: missing_fields
+                        message: "Missing required fields: username,password"
+                        fields: [username, password]
+
+        UnexpectedResourceIdError:
+            allOf:
+                - $ref: "#/components/schemas/Error"
+                - type: object
+                  properties:
+                      id:
+                          type: string
+                          description: The identifier that was unexpectedly supplied.
+
+        # --- Auth ---------------------------------------------------------------
+        SignUpRequest:
+            type: object
+            required: [username, password, consent]
+            properties:
+                username:
+                    type: string
+                password:
+                    type: string
+                    format: password
+                consent:
+                    type: boolean
+                    description: |
+                        Consent to data donation. Must be `true`; a value of `false` is rejected
+                        with a `consent_required` error. The server stores the timestamp at which
+                        consent was granted.
+                email:
+                    type: string
+                    format: email
+                    description: Optional; a random internal address is used when omitted.
+                secret:
+                    type: string
+                    description: |
+                        Registration secret; required only when the server sets AUTH_SECRET to a
+                        non-empty value, and then it must match exactly. An unset or empty
+                        AUTH_SECRET leaves sign-up open and ignores this field.
+
+        SignInRequest:
+            type: object
+            required: [username, password]
+            properties:
+                username:
+                    type: string
+                password:
+                    type: string
+                    format: password
+
+        DeleteUserRequest:
+            type: object
+            required: [password, completeDeletion]
+            properties:
+                password:
+                    type: string
+                    format: password
+                    description: The account password, to confirm the request.
+                completeDeletion:
+                    type: boolean
+                    description: |
+                        `true` asks the admins to delete all of the user's data completely;
+                        the admins get a mail about it. `false` only deactivates the account
+                        and keeps the data.
+
+        UpdateUserRequest:
+            type: object
+            minProperties: 1
+            properties:
+                username:
+                    type: string
+                    description: New username.
+                email:
+                    type: string
+                    format: email
+                    description: New email address.
+
+        UpdatePasswordRequest:
+            type: object
+            required: [currentPassword, newPassword]
+            properties:
+                currentPassword:
+                    type: string
+                    format: password
+                newPassword:
+                    type: string
+                    format: password
+
+        UserResponse:
+            type: object
+            description: Authenticated user profile returned by the get-user endpoint.
+            required: [id, username, email, name]
+            properties:
+                id:
+                    type: string
+                    format: uuid
+                username:
+                    type: string
+                email:
+                    type: string
+                    format: email
+                name:
+                    type: string
+            additionalProperties: true
+
+        UserUpdateResponse:
+            anyOf:
+                - type: object
+                  description: Result returned when only one field is updated.
+                  additionalProperties: true
+                - type: object
+                  description: Results returned when both username and email are updated.
+                  required: [username, email]
+                  properties:
+                      username:
+                          type: object
+                          additionalProperties: true
+                      email:
+                          type: object
+                          additionalProperties: true
+
+        SessionResponse:
+            type: object
+            description: better-auth session payload returned on sign-up / sign-in.
+            properties:
+                token:
+                    type: string
+                    description: Session token to be used as a Bearer token.
+                user:
+                    type: object
+                    properties:
+                        id:
+                            type: string
+                            format: uuid
+                        username:
+                            type: string
+                        email:
+                            type: string
+                            format: email
+                        name:
+                            type: string
+                    additionalProperties: true
+            additionalProperties: true
+
+        ApiKey:
+            type: object
+            description: better-auth API key object. The plaintext `key` is only present on creation.
+            properties:
+                id:
+                    type: string
+                    format: uuid
+                name:
+                    type: [string, "null"]
+                key:
+                    type: string
+                    description: Plaintext key value; only returned by the create endpoint.
+                userId:
+                    type: string
+                    format: uuid
+                enabled:
+                    type: boolean
+                expiresAt:
+                    type: [string, "null"]
+                    format: date-time
+                metadata:
+                    type: object
+                    properties:
+                        clientId:
+                            type: string
+                            format: uuid
+                    additionalProperties: true
+            additionalProperties: true
+
+        # --- Households ---------------------------------------------------------
+        Household:
+            type: object
+            properties:
+                id:
+                    type: string
+                    format: uuid
+                userId:
+                    type: string
+                    format: uuid
+                name:
+                    type: [string, "null"]
+                numberInhabitants:
+                    type: [integer, "null"]
+                zip:
+                    type: [string, "null"]
+                country:
+                    type: [string, "null"]
+
+        HouseholdCreateRequest:
+            type: object
+            required: [userId]
+            properties:
+                userId:
+                    type: string
+                    format: uuid
+                    description: Must equal the authenticated user's id.
+                name:
+                    type: string
+                numberInhabitants:
+                    type: integer
+                zip:
+                    type: string
+                country:
+                    type: string
+
+        HouseholdUpdateRequest:
+            type: object
+            minProperties: 1
+            description: At least one field must be supplied.
+            properties:
+                name:
+                    type: string
+                numberInhabitants:
+                    type: integer
+                zip:
+                    type: string
+                country:
+                    type: string
+
+        # --- Clients ------------------------------------------------------------
+        Client:
+            type: object
+            properties:
+                id:
+                    type: string
+                    format: uuid
+                householdId:
+                    type: string
+                    format: uuid
+                name:
+                    type: [string, "null"]
+                type:
+                    $ref: "#/components/schemas/ClientType"
+
+        ClientCreateRequest:
+            type: object
+            required: [householdId, type]
+            properties:
+                householdId:
+                    type: string
+                    format: uuid
+                type:
+                    $ref: "#/components/schemas/ClientType"
+                name:
+                    type: string
+
+        ClientType:
+            type: string
+            enum: [home_assistant, openhab, shelly, victron, unknown]
+
+        ClientUpdateRequest:
+            type: object
+            minProperties: 1
+            description: At least one field must be supplied.
+            properties:
+                name:
+                    type: string
+                type:
+                    $ref: "#/components/schemas/ClientType"
+
+        # --- Meters -------------------------------------------------------------
+        ApplianceType:
+            type: string
+            description: |
+                Type of appliance a meter is measuring. Mirrors the `appliance_type`
+                enum in `src/db/schema/enums/appliance_type.sql`, which is the primary
+                list; keep this one in sync with it.
+                Use `unknown` when the appliance was never identified and `custom`
+                when it is known but has no value of its own yet, in which case its
+                name goes into `applianceTypeCustom`.
+            enum:
+                # Whole home and energy
+                - household_aggregated
+                - sub_circuit
+                - pv
+                - battery_storage
+                - wind_turbine
+                - fuel_cell
+                - backup_generator
+                - energy_manager
+                - ev_charger
+                - grid
+                # Cold storage
+                - fridge
+                - freezer
+                - fridge_freezer
+                - chest_freezer
+                - mini_fridge
+                - wine_cooler
+                - ice_maker
+                # Cooking
+                - oven
+                - steam_oven
+                - toaster_oven
+                - stove
+                - hot_plate
+                - pizza_oven
+                - warming_drawer
+                - microwave
+                - air_fryer
+                - deep_fryer
+                - grill
+                - raclette_grill
+                - electric_wok
+                - slow_cooker
+                - rice_cooker
+                - sous_vide_cooker
+                - egg_cooker
+                - yogurt_maker
+                - bread_maker
+                - sandwich_maker
+                - waffle_iron
+                - food_dehydrator
+                - range_hood
+                # Small kitchen appliances
+                - kettle
+                - coffee_machine
+                - coffee_grinder
+                - milk_frother
+                - toaster
+                - blender
+                - food_processor
+                - stand_mixer
+                - juicer
+                - ice_cream_maker
+                - vacuum_sealer
+                - water_dispenser
+                # Laundry
+                - washing_machine
+                - dryer
+                - washer_dryer
+                - drying_cabinet
+                - shoe_dryer
+                - iron
+                - garment_steamer
+                # Cleaning
+                - dishwasher
+                - vacuum_cleaner
+                - robot_vacuum
+                - steam_cleaner
+                - carpet_cleaner
+                - window_vacuum
+                # Heating and hot water
+                - heat_pump
+                - boiler
+                - air_handler
+                - electric_heater
+                - fan_heater
+                - oil_radiator
+                - infrared_heater
+                - underfloor_heating
+                - heated_towel_rail
+                - electric_blanket
+                - heat_lamp
+                - electric_fireplace
+                - pellet_stove
+                - water_heater
+                - instant_water_heater
+                - circulation_pump
+                # Cooling and air
+                - air_conditioner
+                - evaporative_cooler
+                - fan
+                - ceiling_fan
+                - extractor_fan
+                - radon_fan
+                - ventilation
+                - dehumidifier
+                - humidifier
+                - air_purifier
+                # Water
+                - water_pump
+                - well_pump
+                - sump_pump
+                - water_softener
+                - water_treatment
+                - pond_pump
+                - pool_pump
+                - pool_heater
+                - pool_cleaner
+                - hot_tub
+                - sauna
+                # Bathroom
+                - electric_shower
+                - shower_pump
+                - steam_generator
+                - bidet
+                - heated_mirror
+                # Garden and outdoor
+                - irrigation_system
+                - greenhouse_heater
+                - grow_light
+                - lawn_mower
+                - robot_mower
+                - garden_tool
+                - pressure_washer
+                - patio_heater
+                - electric_fence
+                - insect_killer
+                - snow_melting
+                # Doors, gates and shutters
+                - garage_door
+                - gate_opener
+                - roller_shutter
+                - blinds
+                - awning
+                - window_opener
+                # Computers and network
+                - computer
+                - laptop
+                - monitor
+                - docking_station
+                - printer
+                - "3d_printer"
+                - scanner
+                - paper_shredder
+                - server
+                - nas
+                - mining_rig
+                - router
+                - modem
+                - network_switch
+                - wifi_repeater
+                - cordless_phone
+                - ups
+                - phone_charger
+                # Charger for e-bikes, e-scooters and similar; `ev_charger` is for cars
+                - ebike_charger
+                # Any other charger: laptop, camera, cordless tool battery, power bank
+                - device_charger
+                # Entertainment
+                - tv
+                - set_top_box
+                - streaming_device
+                - media_player
+                - projector
+                - audio_system
+                - amplifier
+                - speaker
+                - soundbar
+                - smart_speaker
+                - radio
+                - game_console
+                - vr_headset
+                - musical_instrument
+                # Lighting; `lamp` is a single lamp, `lighting` a whole circuit
+                - lamp
+                - lighting
+                - outdoor_lighting
+                - decorative_lighting
+                # Home systems
+                - security_system
+                - surveillance_camera
+                - doorbell
+                - intercom
+                - smart_lock
+                - smart_home_hub
+                - thermostat
+                - weather_station
+                - stair_lift
+                - home_lift
+                # Personal care
+                - hair_dryer
+                - hair_straightener
+                - curling_iron
+                - hair_clipper
+                - electric_shaver
+                - electric_toothbrush
+                - massage_chair
+                - foot_spa
+                # Hobby and workshop
+                - sewing_machine
+                - power_tool
+                - welding_machine
+                - soldering_station
+                - air_compressor
+                - fitness_equipment
+                # Health, mobility and baby care
+                - medical_device
+                - cpap
+                - oxygen_concentrator
+                - mobility_scooter
+                - baby_monitor
+                - breast_pump
+                # Pets
+                - aquarium
+                - terrarium
+                - pet_feeder
+                - litter_box
+                # Fallbacks
+                # The appliance is known but has no value of its own here. The name
+                # is sent in applianceTypeCustom, which is required with this value.
+                - custom
+                - unknown
+
+        Meter:
+            type: object
+            properties:
+                id:
+                    type: string
+                    format: uuid
+                clientId:
+                    type: [string, "null"]
+                    format: uuid
+                applianceType:
+                    oneOf:
+                        - $ref: "#/components/schemas/ApplianceType"
+                        - type: "null"
+                applianceTypeCustom:
+                    type: [string, "null"]
+                    description: |
+                        Free-text appliance name. Non-null exactly when `applianceType`
+                        is `custom`, and null for every other appliance type.
+                applianceTypeSuggested:
+                    oneOf:
+                        - $ref: "#/components/schemas/ApplianceType"
+                        - type: "null"
+                    description: |
+                        Appliance type the server guessed from the meter's `name`, using
+                        an LLM. Read-only: it is filled in by a background task after the
+                        meter is created and after its `name` changes, and no request body
+                        can set it. It never holds `custom`, and holds `unknown` when the
+                        name did not identify an appliance. `null` means no suggestion has
+                        been made yet, either because none has run so far or because the
+                        server has no LLM configured. It is only a hint for the front-end;
+                        it never changes `applianceType`, which stays whatever the user
+                        set.
+                householdId:
+                    type: [string, "null"]
+                    format: uuid
+                name:
+                    type: [string, "null"]
+                vendor:
+                    type: [string, "null"]
+                model:
+                    type: [string, "null"]
+
+        MeterCreateRequest:
+            type: object
+            required: [name, vendor, model]
+            properties:
+                name:
+                    type: string
+                vendor:
+                    type: string
+                model:
+                    type: string
+                applianceType:
+                    oneOf:
+                        - $ref: "#/components/schemas/ApplianceType"
+                        - type: "null"
+                    description: |
+                        Defaults to `unknown` when omitted or null, unless
+                        `applianceTypeCustom` is supplied, which implies `custom`.
+                applianceTypeCustom:
+                    type: string
+                    maxLength: 64
+                    description: |
+                        Free-text appliance name, for an appliance that has no value of
+                        its own in `ApplianceType`. Supplying it sets `applianceType` to
+                        `custom`, so `applianceType` may be omitted. Sending it together
+                        with any other appliance type is rejected, as is `applianceType:
+                        custom` without it.
+
+        MeterUpdateRequest:
+            type: object
+            minProperties: 1
+            description: At least one field must be supplied.
+            properties:
+                name:
+                    type: string
+                vendor:
+                    type: string
+                model:
+                    type: string
+                applianceType:
+                    $ref: "#/components/schemas/ApplianceType"
+                applianceTypeCustom:
+                    type: [string, "null"]
+                    maxLength: 64
+                    description: |
+                        Free-text appliance name; setting it moves the meter to
+                        `applianceType: custom`. Setting `applianceType` to any other
+                        value clears it. `null` clears it explicitly and is only accepted
+                        together with a non-`custom` `applianceType`.
+
+        WebMeterUpdateRequest:
+            type: object
+            minProperties: 1
+            description: |
+                Payload accepted by PATCH /web/meters/{meterId}. At least one field must be
+                supplied.
+            properties:
+                applianceType:
+                    $ref: "#/components/schemas/ApplianceType"
+                applianceTypeCustom:
+                    type: [string, "null"]
+                    maxLength: 64
+                    description: |
+                        Free-text appliance name; setting it moves the meter to
+                        `applianceType: custom`. Setting `applianceType` to any other
+                        value clears it.
+                name:
+                    type: string
+
+        # --- Power data ---------------------------------------------------------
+        PowerDataRequest:
+            type: object
+            required: [timestamp]
+            properties:
+                timestamp:
+                    type: string
+                    format: date-time
+                    description: ISO-8601 / TIMESTAMPTZ timestamp of the measurement.
+                power:
+                    type: number
+                    format: float
+                    description: Instantaneous power (W).
+                energy:
+                    type: number
+                    format: float
+                    description: Cumulative energy (e.g. kWh).
+                voltage:
+                    type: number
+                    format: float
+                    description: Voltage (V).
+                current:
+                    type: number
+                    format: float
+                    description: Current (A).
+
+        PowerDataBatchRequest:
+            type: object
+            required: [t0, meters]
+            properties:
+                t0:
+                    type: string
+                    format: date-time
+                    description: Base timestamp all `dt` offsets are relative to.
+                meters:
+                    type: array
+                    description: |
+                        One entry per meter. Entries for meters the client does not own are
+                        skipped and reported back in `unknownMeters`.
+                    items:
+                        $ref: "#/components/schemas/PowerDataBatchMeter"
+            examples:
+                - t0: "2026-07-27T10:00:00Z"
+                  meters:
+                      - id: 8f2a1c94-3d5e-4b7a-9c10-6e8d4f2a1b33
+                        dt: [0, 60, 120]
+                        power: [412.5, 398.1, null]
+                        energy: [10.21, 10.28, 10.35]
+
+        PowerDataBatchMeter:
+            type: object
+            required: [id, dt]
+            properties:
+                id:
+                    type: string
+                    format: uuid
+                    description: Meter the readings belong to. Must be owned by the client.
+                dt:
+                    type: array
+                    items:
+                        type: integer
+                    description: |
+                        Whole second offsets from `t0`, one per reading. Sets how many readings
+                        this meter contributes and how long each channel array must be.
+                power:
+                    type: array
+                    items:
+                        type: [number, "null"]
+                        format: float
+                    description: Instantaneous power (W), one value per `dt` entry.
+                energy:
+                    type: array
+                    items:
+                        type: [number, "null"]
+                        format: float
+                    description: Cumulative energy (e.g. kWh), one value per `dt` entry.
+                voltage:
+                    type: array
+                    items:
+                        type: [number, "null"]
+                        format: float
+                    description: Voltage (V), one value per `dt` entry.
+                current:
+                    type: array
+                    items:
+                        type: [number, "null"]
+                        format: float
+                    description: Current (A), one value per `dt` entry.
+
+        PowerDataBatchResponse:
+            type: object
+            required: [accepted, unknownMeters]
+            properties:
+                accepted:
+                    type: integer
+                    description: |
+                        Points newly written. Points already stored, points repeated within the
+                        batch, readings without any measurement and readings for unknown meters
+                        are not counted.
+                unknownMeters:
+                    type: array
+                    items:
+                        type: string
+                        format: uuid
+                    description: |
+                        Distinct meter IDs from the batch that do not belong to this client.
+                        Their readings were not stored.
+
+        PowerDataPoint:
+            type: object
+            properties:
+                timestamp:
+                    type: string
+                    format: date-time
+                    description: Reading timestamp, or start of the aggregation bucket.
+                meterId:
+                    type: [string, "null"]
+                    format: uuid
+                    description: |
+                        `null` in the combined series returned by the client-scoped bucketed
+                        ranges.
+                power:
+                    type: [number, "null"]
+                    format: float
+                    description: Power (W).
+                energy:
+                    type: [number, "null"]
+                    format: float
+                    description: |
+                        Raw cumulative energy counter for `live`; net change of the counter
+                        within the bucket for the bucketed ranges.
+                voltage:
+                    type: [number, "null"]
+                    format: float
+                    description: Voltage (V).
+                current:
+                    type: [number, "null"]
+                    format: float
+                    description: Current (A).
+
+        # --- Shared response bodies --------------------------------------------
+        IdResponse:
+            type: object
+            properties:
+                id:
+                    type: string
+                    format: uuid
+
+        MeterIdResponse:
+            type: object
+            properties:
+                meterId:
+                    type: string
+                    format: uuid
+
+        ClientIdResponse:
+            type: object
+            properties:
+                clientId:
+                    type: string
+                    format: uuid

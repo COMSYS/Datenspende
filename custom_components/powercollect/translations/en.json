@@ -148,7 +148,10 @@
                 },
                 "step": {
                     "init": {
-                        "description": "The server no longer accepts {title}, so no data is donated. This happens when this installation, its household or your account was deleted on the website.\nSubmit to remove the integration.",
+                        "description": "The server no longer accepts {title}, so no data is donated. This happens when this installation, its household or your account was deleted on the website.",
+                        "menu_options": {
+                            "remove": "Remove the integration"
+                        },
                         "title": "{title} is no longer accepted by the server"
                     }
                 }
@@ -162,7 +165,10 @@
                 },
                 "step": {
                     "init": {
-                        "description": "The server no longer knows the meter {meter}, so its data is no longer donated. This happens when the meter was deleted on the website.\nSubmit to remove it from the integration.",
+                        "description": "The server no longer knows the meter {meter}, so its data is no longer donated. This happens when the meter was deleted on the website.",
+                        "menu_options": {
+                            "remove": "Remove the meter from the integration"
+                        },
                         "title": "Meter {meter} is unknown to the server"
                     }
                 }

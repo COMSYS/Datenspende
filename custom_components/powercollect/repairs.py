@@ -2,8 +2,6 @@
 
 from typing import Any
 
-import voluptuous as vol
-
 from homeassistant.components.repairs import RepairsFlow
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResult
@@ -19,29 +17,40 @@ class UnknownMeterRepairFlow(RepairsFlow):
         self._entry_id = entry_id
         self._meter_id = meter_id
 
+    def _get_meter(self) -> dict[str, Any] | None:
+        """Return the meter from the config entry, or None if it is gone."""
+        entry = self.hass.config_entries.async_get_entry(self._entry_id)
+        if entry is None:
+            return None
+        for meter in entry.data["meters"]:
+            if meter["meter_id"] == self._meter_id:
+                return meter
+        return None
+
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
-        """Confirm removing the meter; the server already dropped it."""
-        entry = self.hass.config_entries.async_get_entry(self._entry_id)
-        if entry is None:
-            return self.async_abort(reason="meter_not_found")
-
-        meter = None
-        for m in entry.data["meters"]:
-            if m["meter_id"] == self._meter_id:
-                meter = m
-                break
+        """Show the meter and the option to remove it."""
+        meter = self._get_meter()
         if meter is None:
             return self.async_abort(reason="meter_not_found")
 
-        if user_input is None:
-            return self.async_show_form(
-                step_id="init",
-                data_schema=vol.Schema({}),
-                description_placeholders={"meter": meter["name"]},
-            )
+        return self.async_show_menu(
+            step_id="init",
+            menu_options=["remove"],
+            description_placeholders={"meter": meter["name"]},
+        )
 
+    async def async_step_remove(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Remove the meter from the integration; the server already dropped it."""
+        entry = self.hass.config_entries.async_get_entry(self._entry_id)
+        meter = self._get_meter()
+        if entry is None or meter is None:
+            return self.async_abort(reason="meter_not_found")
+
+        # Work on copies: the entry's data must not be changed in place.
         meters = list(entry.data["meters"])
         observed_devices = dict(entry.data.get("observed_devices", {}))
         manual_meters = dict(entry.data.get("manual_meters", {}))
@@ -87,12 +96,18 @@ class RejectedClientRepairFlow(RepairsFlow):
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
-        """Confirm removing the integration."""
+        """Show the option to remove the integration."""
         if self.hass.config_entries.async_get_entry(self._entry_id) is None:
             return self.async_abort(reason="entry_not_found")
 
-        if user_input is None:
-            return self.async_show_form(step_id="init", data_schema=vol.Schema({}))
+        return self.async_show_menu(step_id="init", menu_options=["remove"])
+
+    async def async_step_remove(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Remove the integration."""
+        if self.hass.config_entries.async_get_entry(self._entry_id) is None:
+            return self.async_abort(reason="entry_not_found")
 
         await self.hass.config_entries.async_remove(self._entry_id)
         return self.async_create_entry(data={})
