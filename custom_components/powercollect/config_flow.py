@@ -40,7 +40,7 @@ _LOGGER = logging.getLogger(__name__)
 
 NEW_HOUSEHOLD = "new_household"
 
-# A voltage above this, together with a frequency sensor, marks a meter as AC.
+# Without a frequency sensor, a voltage at or below this marks a meter as DC.
 AC_MIN_VOLTAGE = 100.0
 
 
@@ -49,8 +49,8 @@ def _is_ac_meter(hass: HomeAssistant, entity_ids: list[str]) -> bool:
     """Decide whether a meter measures AC.
 
     Looks at the given entities and at every sensor of the devices they belong to.
-    The meter counts as AC only if one of them is a frequency sensor and a voltage
-    sensor currently reads above AC_MIN_VOLTAGE.
+    A meter counts as AC unless it looks like DC: no frequency sensor, and a
+    voltage sensor currently reads at or below AC_MIN_VOLTAGE.
     """
     ent_reg = er.async_get(hass)
 
@@ -69,7 +69,7 @@ def _is_ac_meter(hass: HomeAssistant, entity_ids: list[str]) -> bool:
         )
 
     has_frequency = False
-    has_mains_voltage = False
+    has_low_voltage = False
 
     for e_id in candidates:
         entry = ent_reg.async_get(e_id)
@@ -79,7 +79,7 @@ def _is_ac_meter(hass: HomeAssistant, entity_ids: list[str]) -> bool:
 
         if d_class == "frequency":
             has_frequency = True
-        elif d_class == "voltage" and not has_mains_voltage:
+        elif d_class == "voltage" and not has_low_voltage:
             state_obj = hass.states.get(e_id)
             if state_obj is None or state_obj.state in (
                 STATE_UNAVAILABLE,
@@ -96,9 +96,9 @@ def _is_ac_meter(hass: HomeAssistant, entity_ids: list[str]) -> bool:
                 )
             except ValueError, HomeAssistantError:
                 continue
-            has_mains_voltage = volts > AC_MIN_VOLTAGE
+            has_low_voltage = volts <= AC_MIN_VOLTAGE
 
-    return has_frequency and has_mains_voltage
+    return has_frequency or not has_low_voltage
 
 
 class MeterListEntry:
