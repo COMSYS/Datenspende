@@ -13,12 +13,19 @@ from homeassistant.config_entries import (
     ConfigFlowResult,
     OptionsFlow,
 )
-from homeassistant.const import EntityCategory
-from homeassistant.core import callback
+from homeassistant.const import (
+    STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
+    EntityCategory,
+    UnitOfElectricPotential,
+)
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.data_entry_flow import section
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr, entity_registry as er, selector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.util.location import async_detect_location_info
+from homeassistant.util.unit_conversion import ElectricPotentialConverter
 
 from .api import (
     POWERCOLLECT_BASE_URL,
@@ -32,6 +39,66 @@ from .const import DOMAIN, NAME
 _LOGGER = logging.getLogger(__name__)
 
 NEW_HOUSEHOLD = "new_household"
+
+# A voltage above this, together with a frequency sensor, marks a meter as AC.
+AC_MIN_VOLTAGE = 100.0
+
+
+@callback
+def _is_ac_meter(hass: HomeAssistant, entity_ids: list[str]) -> bool:
+    """Decide whether a meter measures AC.
+
+    Looks at the given entities and at every sensor of the devices they belong to.
+    The meter counts as AC only if one of them is a frequency sensor and a voltage
+    sensor currently reads above AC_MIN_VOLTAGE.
+    """
+    ent_reg = er.async_get(hass)
+
+    device_ids = set()
+    for e_id in entity_ids:
+        entry = ent_reg.async_get(e_id)
+        if entry and entry.device_id:
+            device_ids.add(entry.device_id)
+
+    candidates = set(entity_ids)
+    for device_id in device_ids:
+        candidates.update(
+            e.entity_id
+            for e in er.async_entries_for_device(ent_reg, device_id)
+            if e.domain == "sensor"
+        )
+
+    has_frequency = False
+    has_mains_voltage = False
+
+    for e_id in candidates:
+        entry = ent_reg.async_get(e_id)
+        if entry is None:
+            continue
+        d_class = str(entry.device_class or entry.original_device_class).lower()
+
+        if d_class == "frequency":
+            has_frequency = True
+        elif d_class == "voltage" and not has_mains_voltage:
+            state_obj = hass.states.get(e_id)
+            if state_obj is None or state_obj.state in (
+                STATE_UNAVAILABLE,
+                STATE_UNKNOWN,
+            ):
+                continue
+            try:
+                volts = ElectricPotentialConverter.convert(
+                    float(state_obj.state),
+                    state_obj.attributes.get(
+                        "unit_of_measurement", UnitOfElectricPotential.VOLT
+                    ),
+                    UnitOfElectricPotential.VOLT,
+                )
+            except ValueError, HomeAssistantError:
+                continue
+            has_mains_voltage = volts > AC_MIN_VOLTAGE
+
+    return has_frequency and has_mains_voltage
 
 
 class MeterListEntry:
@@ -994,7 +1061,9 @@ class PowerCollectConfigFlow(PowerCollectBaseFlow, ConfigFlow, domain=DOMAIN):
             entity_ids = [e.entity_id for e in entries if e.domain == "sensor"]
 
             try:
-                meter_id = await api.register_meter(name, vendor, model)
+                meter_id = await api.register_meter(
+                    name, vendor, model, _is_ac_meter(self.hass, entity_ids)
+                )
                 meter_ids[device_id] = meter_id
 
                 self.meters.append(
@@ -1011,7 +1080,9 @@ class PowerCollectConfigFlow(PowerCollectBaseFlow, ConfigFlow, domain=DOMAIN):
 
         for meter_name, assigned_entities in self.manual_meters.items():
             try:
-                meter_id = await api.register_meter(meter_name, "", "")
+                meter_id = await api.register_meter(
+                    meter_name, "", "", _is_ac_meter(self.hass, assigned_entities)
+                )
 
                 # Keep map synced
                 self.custom_meter_map[meter_name] = meter_id
@@ -1141,7 +1212,9 @@ class PowerCollectOptionsFlow(PowerCollectBaseFlow, OptionsFlow):
             else:
                 # Completely new hardware device added
                 try:
-                    meter_id = await api.register_meter(name, vendor, model)
+                    meter_id = await api.register_meter(
+                        name, vendor, model, _is_ac_meter(self.hass, entity_ids)
+                    )
                     new_observed_devices[device_id] = meter_id
                     new_meters.append(
                         MeterListEntry(meter_id, name, vendor, model, entity_ids)
@@ -1172,7 +1245,12 @@ class PowerCollectOptionsFlow(PowerCollectBaseFlow, OptionsFlow):
             else:
                 # Completely new virtual meter added
                 try:
-                    meter_id = await api.register_meter(meter_name, "", "")
+                    meter_id = await api.register_meter(
+                        meter_name,
+                        "",
+                        "",
+                        _is_ac_meter(self.hass, assigned_entities),
+                    )
                     self.custom_meter_map[meter_name] = meter_id
                     new_meters.append(
                         MeterListEntry(meter_id, meter_name, "", "", assigned_entities)

@@ -97,7 +97,8 @@ class SubmissionCache:
 
     async def async_load(self) -> None:
         """Restore pending readings and the donation counter from disk."""
-        if data := await self._store.async_load():
+        data = await self._store.async_load()
+        if data:
             self._pending = data["pending"]
             self._donated = data["donated"]
 

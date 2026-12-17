@@ -357,7 +357,8 @@ async def async_unload_entry(
     hass: HomeAssistant, entry: PowerCollectConfigEntry
 ) -> bool:
     """Unload a config entry."""
-    if unloaded := await hass.config_entries.async_unload_platforms(entry, _PLATFORMS):
+    unloaded = await hass.config_entries.async_unload_platforms(entry, _PLATFORMS)
+    if unloaded:
         await entry.runtime_data.cache.async_save()
     return unloaded
 

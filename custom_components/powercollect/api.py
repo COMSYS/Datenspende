@@ -175,7 +175,8 @@ def columnar_payload(readings: list[dict[str, Any]]) -> dict[str, Any]:
             int((_parse_timestamp(reading["timestamp"]) - base).total_seconds())
         )
         for field in MEASUREMENT_FIELDS:
-            if (value := reading.get(field)) is None:
+            value = reading.get(field)
+            if value is None:
                 continue
             column = meter.setdefault(field, [])
             column.extend([None] * (index - len(column)))
@@ -184,7 +185,8 @@ def columnar_payload(readings: list[dict[str, Any]]) -> dict[str, Any]:
     # Channels whose last readings carried no value still have to match the offsets.
     for meter in meters.values():
         for field in MEASUREMENT_FIELDS:
-            if (column := meter.get(field)) is not None:
+            column = meter.get(field)
+            if column is not None:
                 column.extend([None] * (len(meter["dt"]) - len(column)))
 
     return {"t0": readings[0]["timestamp"], "meters": list(meters.values())}
@@ -255,10 +257,10 @@ class PowerCollectAPI:
         except (aiohttp.ClientError, TimeoutError) as e:
             raise PowerCollectConnError(f"Connection error: {e}") from e
 
-    async def register_meter(self, name: str, vendor: str, model: str) -> str:
+    async def register_meter(self, name: str, vendor: str, model: str, ac: bool) -> str:
         """Register a new meter and return its ID."""
         url = f"{self.base_url}/clients/{self.client_id}/meters"
-        payload = {"name": name, "vendor": vendor, "model": model}
+        payload = {"name": name, "vendor": vendor, "model": model, "ac": ac}
 
         try:
             async with self.session.post(

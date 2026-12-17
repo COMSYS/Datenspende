@@ -31,6 +31,15 @@ info:
         some errors add extra fields (see the `Error`, `MissingFieldsError` and
         `UnexpectedResourceIdError` schemas).
 
+        **Type checking of request bodies.** A JSON request body must be a JSON object;
+        anything else (an array, a string, `null`, ...) is rejected with
+        `400 bad_request`. Every known field is checked against the type given in this
+        document. A required field that is absent or `null` gives `400 missing_fields`.
+        A field sent with the wrong type, or sent as `null` where `null` is not allowed,
+        gives `400 bad_request` with a message that names each such field, for example
+        `Invalid field types: ac (expected boolean or null), name (expected string)`.
+        Fields that this document does not list are ignored.
+
         **Not found vs. no access.** A household, client or meter that exists but belongs
         to someone else gets the same `404 not_found` ("Resource not found") as one that
         does not exist. This way the API cannot be used to test whether a foreign ID
@@ -937,14 +946,20 @@ paths:
             tags: [Web Meters]
             summary: Update a meter
             description: |
-                Updates the meter's `applianceType`, `applianceTypeCustom` and/or `name`.
-                At least one updatable field must be supplied. The meter's owning
-                household must belong to the authenticated user.
+                Updates the meter's `applianceType`, `applianceTypeCustom`, `name`, `ac`
+                and/or `producer`. At least one updatable field must be supplied. The
+                meter's owning household must belong to the authenticated user.
+
+                When `applianceType` is set to a producing type (`pv`, `wind_turbine`,
+                `battery_storage`, `fuel_cell`, `backup_generator`) and `producer` is
+                omitted or `null`, the server sets `producer` to `true`. A `producer`
+                value sent in the same request always wins.
 
                 Sending `name` starts a background task that guesses an appliance type from
                 the new name and stores it in `applianceTypeSuggested`, replacing any
                 earlier suggestion. The response does not wait for it, and the guess never
-                changes `applianceType`.
+                changes `applianceType`. The guess may set `producer` (see
+                `Meter.producer`).
             security:
                 - bearerAuth: []
             requestBody:
@@ -962,8 +977,9 @@ paths:
                                 $ref: "#/components/schemas/IdResponse"
                 "400":
                     description: |
-                        Invalid meter ID format, invalid JSON, invalid `applianceType` value,
-                        or no updatable field supplied.
+                        Invalid meter ID format, invalid JSON, a field with a value of the
+                        wrong type, invalid `applianceType` value, or no updatable field
+                        supplied.
                     content:
                         application/json:
                             schema:
@@ -1160,7 +1176,10 @@ paths:
                 from `name` and stores it in the meter's `applianceTypeSuggested`. The
                 response does not wait for it, so a meter read back right away may still
                 have `applianceTypeSuggested: null`. The guess never changes
-                `applianceType`, and a failing guess does not fail the request.
+                `applianceType`, and a failing guess does not fail the request. For
+                users whose `applianceTypeSuggestionsEnabled` is `false`, the guess is
+                still made but never shown in meter responses (see `Meter`). The guess
+                may set `producer` when it was not sent (see `Meter.producer`).
             security:
                 - apiKeyAuth: []
             parameters:
@@ -1180,8 +1199,8 @@ paths:
                                 $ref: "#/components/schemas/MeterIdResponse"
                 "400":
                     description: |
-                        Missing fields (`missing_fields`), invalid JSON, an `applianceType` that
-                        is not a valid value, `applianceTypeCustom` sent with an appliance type
+                        Missing fields (`missing_fields`), invalid JSON, a field with a value
+                        of the wrong type, an `applianceType` that is not a valid value, `applianceTypeCustom` sent with an appliance type
                         other than `custom`, `applianceType: custom` without
                         `applianceTypeCustom`, or an empty `applianceTypeCustom`.
                     content:
@@ -1258,10 +1277,11 @@ paths:
                 "400":
                     description: |
                         Invalid JSON, a body that could not be unpacked (see
-                        `Content-Encoding`), missing `t0` or `meters`, unparsable `t0`, `meters`
-                        not an array, a meter ID that is not a UUID, a missing or non-numeric
-                        `dt`, a channel array whose length differs from `dt`, or more than 10000
-                        readings in one request.
+                        `Content-Encoding`), missing `t0` or `meters`, `t0` not a string or
+                        unparsable, `meters` not an array, a meter ID that is not a UUID, a
+                        missing or non-numeric `dt`, a channel array whose length differs from
+                        `dt`, a channel value that is neither a finite number nor `null`, or
+                        more than 10000 readings in one request.
                     content:
                         application/json:
                             schema:
@@ -1285,9 +1305,9 @@ paths:
             tags: [Meters]
             summary: Update a meter
             description: |
-                At least one of `name`, `vendor`, `model`, `applianceType` or
-                `applianceTypeCustom` must be
-                provided. The meter must belong to the client the API key authenticates as;
+                At least one of `name`, `vendor`, `model`, `applianceType`,
+                `applianceTypeCustom`, `ac` or `producer` must be provided. The meter must
+                belong to the client the API key authenticates as;
                 a meter owned by another client is reported as `404`, indistinguishable from
                 one that does not exist.
 
@@ -1314,8 +1334,9 @@ paths:
                                 $ref: "#/components/schemas/MeterIdResponse"
                 "400":
                     description: |
-                        Invalid meter ID format, invalid JSON, no updatable field supplied, an
-                        `applianceType` that is not a valid value, or an invalid
+                        Invalid meter ID format, invalid JSON, a field with a value of the
+                        wrong type, no updatable field supplied, an `applianceType` that is
+                        not a valid value, or an invalid
                         `applianceType`/`applianceTypeCustom` pair (see
                         `MeterUpdateRequest.applianceTypeCustom`).
                     content:
@@ -1357,7 +1378,8 @@ paths:
             summary: Ingest a power-data point
             description: |
                 Submits a single time-series measurement for the meter. Only `timestamp` is
-                required; any subset of `power`, `energy`, `voltage`, `current` may be sent.
+                required; any subset of `power`, `energy`, `voltage`, `current` may be sent,
+                and each of them may be `null`.
                 Points are keyed by (`timestamp`, meter); a duplicate point is not inserted
                 and currently surfaces as a `500` error.
 
@@ -1381,7 +1403,8 @@ paths:
                 "400":
                     description: |
                         Missing timestamp, invalid JSON, a body that could not be unpacked (see
-                        `Content-Encoding`), or invalid meter ID format.
+                        `Content-Encoding`), a field with a value of the wrong type, or invalid
+                        meter ID format.
                     content:
                         application/json:
                             schema:
@@ -1653,6 +1676,13 @@ components:
                     format: email
                 name:
                     type: string
+                applianceTypeSuggestionsEnabled:
+                    type: boolean
+                    description: |
+                        A/B test group for appliance type suggestions. Chosen at random
+                        (50/50) at sign-up and cannot be changed through the API. When
+                        `false`, meters returned for this user do not contain
+                        `applianceTypeSuggested` and `applianceTypeSuggestedModelId`.
             additionalProperties: true
 
         UserUpdateResponse:
@@ -2081,6 +2111,18 @@ components:
                         server has no LLM configured. It is only a hint for the front-end;
                         it never changes `applianceType`, which stays whatever the user
                         set.
+
+                        Part of an A/B test: the field is left out of the response (not
+                        set to `null`) when the owning user's
+                        `applianceTypeSuggestionsEnabled` is `false`, or when the owning
+                        user cannot be found. The server still makes and stores the
+                        suggestion for these users; it is only hidden.
+                applianceTypeSuggestedModelId:
+                    type: [string, "null"]
+                    description: |
+                        ID of the LLM model that made `applianceTypeSuggested`. Read-only.
+                        `null` when no suggestion has been made yet. It is left out of the
+                        response in the same cases as `applianceTypeSuggested`.
                 householdId:
                     type: [string, "null"]
                     format: uuid
@@ -2090,6 +2132,30 @@ components:
                     type: [string, "null"]
                 model:
                     type: [string, "null"]
+                ac:
+                    type: [boolean, "null"]
+                    description: |
+                        `true` when the meter measures an AC circuit, `false` for DC.
+                        `null` when not known.
+                producer:
+                    type: [boolean, "null"]
+                    description: |
+                        `true` when the appliance produces or feeds in energy (for example
+                        PV, a battery or a generator), `false` when it only uses energy.
+                        `null` when not known.
+
+                        Besides being set directly, it is filled in automatically in two
+                        cases:
+                        - `PATCH /web/meters/{meterId}` sets it to `true` when the new
+                          `applianceType` is `pv`, `wind_turbine`, `battery_storage`,
+                          `fuel_cell` or `backup_generator` and the request does not send
+                          `producer` (or sends `null`).
+                        - The background appliance type guess (see
+                          `applianceTypeSuggested`) sets it to `true` or `false`, based on
+                          whether the guessed type is one of these types. This only
+                          happens while `producer` is still `null` and `applianceType` is
+                          `null` or `unknown`, so a value set by the user is never
+                          replaced.
 
         MeterCreateRequest:
             type: object
@@ -2117,6 +2183,14 @@ components:
                         `custom`, so `applianceType` may be omitted. Sending it together
                         with any other appliance type is rejected, as is `applianceType:
                         custom` without it.
+                ac:
+                    type: [boolean, "null"]
+                    description: See `Meter.ac`. Stored as `null` when omitted.
+                producer:
+                    type: [boolean, "null"]
+                    description: |
+                        See `Meter.producer`. Stored as `null` when omitted; the background
+                        appliance type guess may fill it in later.
 
         MeterUpdateRequest:
             type: object
@@ -2139,6 +2213,14 @@ components:
                         `applianceType: custom`. Setting `applianceType` to any other
                         value clears it. `null` clears it explicitly and is only accepted
                         together with a non-`custom` `applianceType`.
+                ac:
+                    type: [boolean, "null"]
+                    description: See `Meter.ac`. `null` clears the value.
+                producer:
+                    type: [boolean, "null"]
+                    description: |
+                        See `Meter.producer`. `null` clears the value. This route does not
+                        set it automatically from `applianceType`.
 
         WebMeterUpdateRequest:
             type: object
@@ -2158,6 +2240,15 @@ components:
                         value clears it.
                 name:
                     type: string
+                ac:
+                    type: [boolean, "null"]
+                    description: See `Meter.ac`. `null` clears the value.
+                producer:
+                    type: [boolean, "null"]
+                    description: |
+                        See `Meter.producer`. `null` clears the value, unless
+                        `applianceType` is set to a producing type in the same request; then
+                        it is set to `true`.
 
         # --- Power data ---------------------------------------------------------
         PowerDataRequest:
@@ -2169,19 +2260,19 @@ components:
                     format: date-time
                     description: ISO-8601 / TIMESTAMPTZ timestamp of the measurement.
                 power:
-                    type: number
+                    type: [number, "null"]
                     format: float
                     description: Instantaneous power (W).
                 energy:
-                    type: number
+                    type: [number, "null"]
                     format: float
                     description: Cumulative energy (e.g. kWh).
                 voltage:
-                    type: number
+                    type: [number, "null"]
                     format: float
                     description: Voltage (V).
                 current:
-                    type: number
+                    type: [number, "null"]
                     format: float
                     description: Current (A).
 
@@ -2229,94 +2320,3 @@ components:
                         type: [number, "null"]
                         format: float
                     description: Instantaneous power (W), one value per `dt` entry.
-                energy:
-                    type: array
-                    items:
-                        type: [number, "null"]
-                        format: float
-                    description: Cumulative energy (e.g. kWh), one value per `dt` entry.
-                voltage:
-                    type: array
-                    items:
-                        type: [number, "null"]
-                        format: float
-                    description: Voltage (V), one value per `dt` entry.
-                current:
-                    type: array
-                    items:
-                        type: [number, "null"]
-                        format: float
-                    description: Current (A), one value per `dt` entry.
-
-        PowerDataBatchResponse:
-            type: object
-            required: [accepted, unknownMeters]
-            properties:
-                accepted:
-                    type: integer
-                    description: |
-                        Points newly written. Points already stored, points repeated within the
-                        batch, readings without any measurement and readings for unknown meters
-                        are not counted.
-                unknownMeters:
-                    type: array
-                    items:
-                        type: string
-                        format: uuid
-                    description: |
-                        Distinct meter IDs from the batch that do not belong to this client.
-                        Their readings were not stored.
-
-        PowerDataPoint:
-            type: object
-            properties:
-                timestamp:
-                    type: string
-                    format: date-time
-                    description: Reading timestamp, or start of the aggregation bucket.
-                meterId:
-                    type: [string, "null"]
-                    format: uuid
-                    description: |
-                        `null` in the combined series returned by the client-scoped bucketed
-                        ranges.
-                power:
-                    type: [number, "null"]
-                    format: float
-                    description: Power (W).
-                energy:
-                    type: [number, "null"]
-                    format: float
-                    description: |
-                        Raw cumulative energy counter for `live`; net change of the counter
-                        within the bucket for the bucketed ranges.
-                voltage:
-                    type: [number, "null"]
-                    format: float
-                    description: Voltage (V).
-                current:
-                    type: [number, "null"]
-                    format: float
-                    description: Current (A).
-
-        # --- Shared response bodies --------------------------------------------
-        IdResponse:
-            type: object
-            properties:
-                id:
-                    type: string
-                    format: uuid
-
-        MeterIdResponse:
-            type: object
-            properties:
-                meterId:
-                    type: string
-                    format: uuid
-
-        ClientIdResponse:
-            type: object
-            properties:
-                clientId:
-                    type: string
-                    format: uuid
