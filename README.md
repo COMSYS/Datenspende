@@ -1,6 +1,21 @@
 # COMSYS Datenspende
 
-The HACS repository for the COMSYS Datenspende (powercollect-hacs) integration.
+The marketplace repository for the COMSYS Datenspende (powercollect-hacs)
+integration. For more information, see the
+[website](https://datenspende.comsys.rwth-aachen.de).
+
+## Releases
+
+### 0.4.0
+
+- Allow for using an existing household instead of creating a new one when
+  adding the integration.
+- Meters deleted in the web dashboard now show up as a repair issue in Home
+  Assistant, where you can remove them from the integration.
+- New meters are automatically registered as AC or DC.
+- Added a German translation.
+- Readings waiting to be submitted are now saved when the integration reloads.
+- Added a development environment with a configurable server address.
 
 ## Development
 
